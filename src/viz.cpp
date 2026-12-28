@@ -47,6 +47,8 @@ static std::string edge_color(EdgeType t) {
     return "#e74c3c";
   case EdgeType::entity:
     return "#2ecc71";
+  case EdgeType::supersedes:
+    break;
   }
   return "#cccccc";
 }

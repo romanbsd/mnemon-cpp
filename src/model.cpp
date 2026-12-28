@@ -14,6 +14,8 @@ std::string edge_type_str(EdgeType t) {
     return "causal";
   case EdgeType::entity:
     return "entity";
+  case EdgeType::supersedes:
+    return "supersedes";
   }
   return "temporal";
 }
@@ -30,6 +32,9 @@ std::optional<EdgeType> parse_edge_type(std::string_view s) {
   }
   if (s == "entity") {
     return EdgeType::entity;
+  }
+  if (s == "supersedes") {
+    return EdgeType::supersedes;
   }
   return std::nullopt;
 }

@@ -27,6 +27,7 @@ struct RecallResult {
   Intent intent{Intent::General};
   std::string via;
   SignalScores signals;
+  bool superseded{false}; // another insight claims to replace this one
 };
 
 struct RecallMeta {

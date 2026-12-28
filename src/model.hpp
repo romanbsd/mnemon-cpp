@@ -25,7 +25,10 @@ struct Insight {
   std::optional<TimePoint> deleted_at;
 };
 
-enum class EdgeType { temporal, semantic, causal, entity };
+// supersedes records that the source insight replaces the target. Unlike the
+// other types it is not a similarity signal but an authority claim: the target
+// is kept for lineage and demoted in recall.
+enum class EdgeType { temporal, semantic, causal, entity, supersedes };
 
 std::string edge_type_str(EdgeType t);
 std::optional<EdgeType> parse_edge_type(std::string_view s);
