@@ -1398,11 +1398,16 @@ std::vector<std::string> Database::find_insights_with_entity(const std::string& 
   return out;
 }
 
+// Entities on more than about 1% of a store carry little signal, and admitting
+// them lets ordinary words ("make", "file") spread from write to write. The
+// floor of 20 keeps useful vocabulary in small stores.
 std::unordered_set<std::string> Database::load_known_entities() {
   std::unordered_set<std::string> known;
   Statement st(db_,
-               "SELECT DISTINCT je.value FROM insights i, json_each(i.entities) je "
-               "WHERE i.deleted_at IS NULL");
+               "SELECT je.value FROM insights i, json_each(i.entities) je "
+               "WHERE i.deleted_at IS NULL AND je.value IS NOT NULL "
+               "GROUP BY je.value HAVING COUNT(DISTINCT i.id) <= "
+               "MAX(20, 0.01 * (SELECT COUNT(*) FROM insights WHERE deleted_at IS NULL))");
   while (st.step()) {
     std::string v = st.column_text(0);
     if (!v.empty()) {
