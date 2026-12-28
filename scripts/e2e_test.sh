@@ -776,6 +776,18 @@ assert_contains "log has link ops" "$OUT" "link"
 OUT=$($M --data-dir "$TESTDIR6" log --limit 30)
 assert_contains "log has gc ops" "$OUT" "gc"
 
+step "previews truncate by character, not byte"
+CJKDIR="$TESTDATA/cjk_preview"
+repeat() { printf "%0.s$1" $(seq "$2"); }
+$M --data-dir "$CJKDIR" remember --no-diff "$(repeat 记 70)" --cat fact > /dev/null
+assert_jq "log keeps 57 characters" "$($M --data-dir "$CJKDIR" log | tail -1 | jq -Rc '[scan("记")] | length')" '.' '57'
+assert_contains "log marks the cut" "$($M --data-dir "$CJKDIR" log)" "记..."
+assert_jq "viz keeps 60 characters" "$($M --data-dir "$CJKDIR" viz --format dot | grep -m1 记 | jq -Rc '[scan("记")] | length')" '.' '60'
+OUT=$($M --data-dir "$CJKDIR" remember "x" --tags "$(repeat 记 40)" 2>&1 || true)
+assert_contains "tag error counts bytes, echoes characters" "$OUT" "tag too long (120 chars, max 100): $(repeat 记 40)"
+OUT=$($M --data-dir "$CJKDIR" remember "x" --entities "$(repeat 记 70)" 2>&1 || true)
+assert_contains "entity error echoes 50 characters" "$OUT" "entity too long (210 chars, max 200): $(repeat 记 50)"
+
 # ══════════════════════════════════════════════════════════════════════
 banner "Milestone 7: Embedding Support (Ollama)"
 # ══════════════════════════════════════════════════════════════════════
