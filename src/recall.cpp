@@ -124,10 +124,10 @@ std::vector<VecHit> vector_search_from_cache(const std::unordered_map<std::strin
 }
 
 using ActiveInsights = std::unordered_map<std::string, const Insight*>;
-using EdgeCache = std::unordered_map<std::string, std::vector<Edge>>;
+using TransitionCache = std::unordered_map<std::string, std::vector<Transition>>;
 
 // Layered beam: expand neighbors by structural edge weight + optional cosine to query; keep top `beam` per depth.
-// Anchors' neighborhoods overlap, so edge_cache holds each node's edges for the whole recall. A neighbor missing from
+// Anchors' neighborhoods overlap, so transition_cache holds each node's ranked edges for the whole recall. A neighbor missing from
 // `active` is soft-deleted and never enters insight_map.
 void beam_search_from_anchor(Database& db, const std::string& start_id, double start_score,
                              std::span<const float> query_vec, const IntentWeights& weights, const Trav& params,
@@ -135,7 +135,7 @@ void beam_search_from_anchor(Database& db, const std::string& start_id, double s
                              std::unordered_map<std::string, std::string>& via_map,
                              std::unordered_map<std::string, Insight>& insight_map,
                              const std::unordered_map<std::string, std::vector<float>>* embed_cache,
-                             const ActiveInsights& active, EdgeCache& edge_cache) {
+                             const ActiveInsights& active, TransitionCache& transition_cache) {
   std::unordered_set<std::string> visited;
   visited.insert(start_id);
   int total_visited = 1;
@@ -156,38 +156,23 @@ void beam_search_from_anchor(Database& db, const std::string& start_id, double s
         current.push(cur);
         break;
       }
-      auto cached = edge_cache.find(cur.id);
-      if (cached == edge_cache.end()) {
-        cached = edge_cache.emplace(cur.id, db.get_neighbor_edges(cur.id)).first;
+      auto cached = transition_cache.find(cur.id);
+      if (cached == transition_cache.end()) {
+        cached = transition_cache
+                     .emplace(cur.id, rank_transitions(cur.id, db.get_neighbor_edges(cur.id), query_vec, weights,
+                                                       embed_cache))
+                     .first;
       }
-      for (const auto& e : cached->second) {
+      for (const auto& t : cached->second) {
         if (total_visited >= params.visited) {
           break;
         }
-        std::string neighbor = e.target_id;
-        if (neighbor == cur.id) {
-          neighbor = e.source_id;
-        }
-        double structural = 0;
-        auto wit = weights.find(e.edge_type);
-        if (wit != weights.end()) {
-          structural = wit->second * e.weight;
-        }
-        double semantic = 0;
-        if (!query_vec.empty() && embed_cache) {
-          auto nit = embed_cache->find(neighbor);
-          if (nit != embed_cache->end()) {
-            double cos_sim = mnemon::cosine_similarity(query_vec, nit->second);
-            if (cos_sim > 0) {
-              semantic = cos_sim;
-            }
-          }
-        }
-        double neighbor_score = cur.score + kLambda1 * structural + kLambda2 * semantic;
+        const std::string& neighbor = t.id;
+        const double neighbor_score = cur.score + t.delta;
         auto sit = score_map.find(neighbor);
         if (sit == score_map.end() || neighbor_score > sit->second) {
           score_map[neighbor] = neighbor_score;
-          via_map[neighbor] = edge_type_str(e.edge_type);
+          via_map[neighbor] = edge_type_str(t.edge_type);
           if (!insight_map.count(neighbor)) {
             if (auto ins = active.find(neighbor); ins != active.end()) {
               insight_map[neighbor] = *ins->second;
@@ -271,6 +256,32 @@ std::vector<RecallResult> causal_topological_sort(Database& db, const std::vecto
 }
 
 } // namespace
+
+std::vector<Transition> rank_transitions(const std::string& node_id, const std::vector<Edge>& edges,
+                                         std::span<const float> query_vec, const IntentWeights& weights,
+                                         const EmbeddingMap* embeddings) {
+  std::vector<Transition> out;
+  out.reserve(edges.size());
+  for (const auto& e : edges) {
+    Transition t{e.target_id == node_id ? e.source_id : e.target_id, e.edge_type, 0};
+    if (const auto w = weights.find(e.edge_type); w != weights.end()) {
+      t.delta = kLambda1 * w->second * e.weight;
+    }
+    if (!query_vec.empty() && embeddings) {
+      if (const auto v = embeddings->find(t.id); v != embeddings->end()) {
+        t.delta += kLambda2 * std::max(0.0, static_cast<double>(mnemon::cosine_similarity(query_vec, v->second)));
+      }
+    }
+    out.push_back(std::move(t));
+  }
+  std::sort(out.begin(), out.end(), [](const Transition& a, const Transition& b) {
+    if (a.delta != b.delta) {
+      return a.delta > b.delta;
+    }
+    return a.id != b.id ? a.id < b.id : edge_type_str(a.edge_type) < edge_type_str(b.edge_type);
+  });
+  return out;
+}
 
 // Fused anchors (RRF + L2-normalize) seed the graph; each anchor runs beam_search. Rerank mixes kw/entity/sim/graph.
 RecallResponse intent_aware_recall(Database& db, std::string_view query, const std::vector<float>& query_vec,
@@ -360,10 +371,10 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
 
   const std::unordered_map<std::string, std::vector<float>>* ec_ptr =
       has_embeddings ? &embed_cache : nullptr;
-  EdgeCache edge_cache;
+  TransitionCache transition_cache;
   for (const auto& [id, a] : anchor_map) {
     beam_search_from_anchor(db, id, a.score, query_vec, weights, params, score_map, via_map, insight_map, ec_ptr, active,
-                            edge_cache);
+                            transition_cache);
   }
 
   int traversed_count = static_cast<int>(score_map.size());

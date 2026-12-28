@@ -73,3 +73,35 @@ TEST_CASE("an existing self supersedes edge does not demote its insight") {
   REQUIRE(resp.results.size() == 1);
   CHECK_FALSE(resp.results[0].superseded);
 }
+
+// Upstream 06a1059b: the visit budget cuts a neighborhood off from the back, so
+// the best transition for this query and intent has to come first.
+TEST_CASE("transitions are ranked by intent and similarity, not raw edge weight") {
+  const auto edge = [](const char* from, const char* to, EdgeType type, double weight) {
+    Edge e;
+    e.source_id = from;
+    e.target_id = to;
+    e.edge_type = type;
+    e.weight = weight;
+    return e;
+  };
+  std::vector<Edge> noise;
+  for (const char* id : {"noise3", "noise1", "noise2"}) {
+    noise.push_back(edge("root", id, EdgeType::entity, 1));
+  }
+  const auto best = [&](Edge gold, Intent intent, std::span<const float> query, const EmbeddingMap* vectors) {
+    auto edges = noise;
+    edges.push_back(std::move(gold));
+    return rank_transitions("root", edges, query, get_weights(intent), vectors).front().id;
+  };
+  CHECK(best(edge("root", "gold", EdgeType::causal, 0.9), Intent::Why, {}, nullptr) == "gold");
+  CHECK(best(edge("gold", "root", EdgeType::causal, 0.9), Intent::Why, {}, nullptr) == "gold");
+  CHECK(best(edge("root", "gold", EdgeType::temporal, 0.9), Intent::When, {}, nullptr) == "gold");
+
+  const std::vector<float> query{1, 0};
+  const EmbeddingMap vectors{{"gold", {1, 0}}};
+  CHECK(best(edge("root", "gold", EdgeType::entity, 0.9), Intent::General, query, &vectors) == "gold");
+
+  // Equal scores fall back to the id.
+  CHECK(rank_transitions("root", noise, {}, get_weights(Intent::General), nullptr).front().id == "noise1");
+}
