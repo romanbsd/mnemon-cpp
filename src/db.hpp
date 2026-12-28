@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -120,6 +121,8 @@ public:
   void update_embedding(const std::string& id, const std::vector<float>& v);
   std::vector<float> get_embedding(const std::string& id);
   std::vector<EmbeddedRow> get_all_embeddings();
+  // Active insights among ids, read as one snapshot and without their text.
+  std::unordered_map<std::string, ActiveEmbedding> get_active_embeddings(const std::vector<std::string>& ids);
   std::tuple<int, int> embedding_stats();
   std::vector<Insight> get_insights_without_embedding(int limit);
 

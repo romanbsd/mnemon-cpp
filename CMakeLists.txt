@@ -152,6 +152,7 @@ add_executable(mnemon
   src/diff.cpp
   src/intent.cpp
   src/recall.cpp
+  src/triage.cpp
   src/vector_math.cpp
   src/ollama.cpp
   src/uuid.cpp
@@ -202,7 +203,9 @@ if(BUILD_TESTING)
     tests/db_test.cpp
     tests/recall_test.cpp
     tests/intent_test.cpp
+    tests/triage_test.cpp
     src/recall.cpp
+    src/triage.cpp
     src/intent.cpp
     src/zcode_hooks.cpp
     src/diff.cpp

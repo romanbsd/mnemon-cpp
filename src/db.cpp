@@ -1265,6 +1265,36 @@ std::vector<float> Database::get_embedding(const std::string& id) {
   return mnemon::deserialize_vector(p, static_cast<size_t>(n));
 }
 
+std::unordered_map<std::string, ActiveEmbedding>
+Database::get_active_embeddings(const std::vector<std::string>& ids) {
+  std::unordered_map<std::string, ActiveEmbedding> out;
+  if (ids.empty()) {
+    return out;
+  }
+  Statement version(db_, "PRAGMA user_version");
+  if (!version.step() || version.column_int(0) < kEmbeddingFloat32UserVersion) {
+    throw std::runtime_error("legacy embeddings: migrate the store before reading float32 vectors");
+  }
+  std::string marks = "?";
+  for (size_t i = 1; i < ids.size(); ++i) {
+    marks += ",?";
+  }
+  Statement st(db_, ("SELECT id, embedding, EXISTS (SELECT 1 FROM edges WHERE target_id = insights.id AND "
+                     "edge_type = 'supersedes' AND source_id != target_id) "
+                     "FROM insights WHERE deleted_at IS NULL AND id IN (" + marks + ")").c_str());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    st.bind_text(static_cast<int>(i) + 1, ids[i]);
+  }
+  while (st.step()) {
+    auto& row = out[st.column_text(0)];
+    if (!st.column_null(1)) {
+      row.embedding = mnemon::deserialize_vector(st.column_blob(1), static_cast<size_t>(st.column_bytes(1)));
+    }
+    row.superseded = st.column_int(2) != 0;
+  }
+  return out;
+}
+
 std::vector<EmbeddedRow> Database::get_all_embeddings() {
   Statement st(db_, "SELECT id, embedding FROM insights WHERE deleted_at IS NULL AND embedding IS NOT NULL");
   std::vector<EmbeddedRow> out;

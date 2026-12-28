@@ -55,6 +55,11 @@ struct EmbeddedRow {
   std::vector<float> embedding;
 };
 
+struct ActiveEmbedding {
+  std::optional<std::vector<float>> embedding; // empty when not embedded yet
+  bool superseded{false};
+};
+
 struct RetentionCandidate {
   Insight insight;
   double effective_importance{0};
