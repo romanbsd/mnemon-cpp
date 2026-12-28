@@ -1140,6 +1140,16 @@ OUT=$($M --data-dir "$TESTDIR3" recall "test" --smart --intent INVALID 2>&1 || t
 assert_contains "rejects invalid intent" "$OUT" "unknown intent"
 
 # ══════════════════════════════════════════════════════════════════════
+banner "Update command"
+
+# ══════════════════════════════════════════════════════════════════════
+OUT=$($M update 2>&1 >/dev/null; echo "exit=$?") || true
+assert_contains "update points at the npm migration" "$OUT" 'this Mnemon installation is not managed by npm; migrate once with: npm install --global @mnemon-dev/mnemon@latest'
+assert_contains "update exits nonzero" "$OUT" 'exit=1'
+OUT=$($M update extra 2>&1 || true)
+assert_not_contains "update rejects arguments" "$OUT" 'migrate once with'
+
+# ══════════════════════════════════════════════════════════════════════
 banner "Input Validation: limit flags"
 # ══════════════════════════════════════════════════════════════════════
 
