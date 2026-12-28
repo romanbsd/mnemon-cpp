@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=fe842a1f24fe58fe300e36729b51c405584d0c9e
-last_sha_subject=fix(search): keep combining marks inside words
-last_sha_date=2026-12-24T08:46:23+06:00
+last_sha=927e187dd9157b726b7ad591b78a1b6506012d6b
+last_sha_subject=fix(search): keep a zero-width joiner inside its word
+last_sha_date=2026-12-24T08:46:31+06:00

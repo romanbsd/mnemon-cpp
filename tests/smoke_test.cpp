@@ -295,5 +295,8 @@ TEST_CASE("tokenize: combining marks continue a word, variation selectors do not
   CHECK(tokenize("बिल्ली") == TokenSet{"बिल्ली"});
   CHECK(tokenize("বাংলা ভাষা") == TokenSet{"বাংলা", "ভাষা"});
   CHECK(tokenize("cafe\u0301") == TokenSet{"cafe\u0301"});
+  // Upstream 927e187d: a Bengali conjunct written with a zero-width joiner.
+  CHECK(tokenize("র\u200d্যালি") == TokenSet{"র\u200d্যালি"});
+  CHECK(tokenize("\U0001f468\u200d\U0001f469").empty());
   CHECK(tokenize("ok \u2764\ufe0f \u26a0\ufe0f 1\ufe0f\u20e3") == TokenSet{"ok", "1"});
 }
