@@ -143,6 +143,7 @@ add_executable(mnemon
   src/time_util.cpp
   src/model_json.cpp
   src/tokenize.cpp
+  src/unicode_class.cpp
   src/keyword.cpp
   src/diff.cpp
   src/intent.cpp
@@ -201,6 +202,7 @@ if(BUILD_TESTING)
     src/zcode_hooks.cpp
     src/diff.cpp
     src/tokenize.cpp
+    src/unicode_class.cpp
     src/keyword.cpp
     src/vector_math.cpp
     src/model.cpp

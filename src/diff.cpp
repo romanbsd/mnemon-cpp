@@ -2,6 +2,7 @@
 
 #include "keyword.hpp"
 #include "tokenize.hpp"
+#include "unicode_class.hpp"
 #include "vector_math.hpp"
 
 #include <algorithm>
@@ -23,38 +24,40 @@ static const char* kNeg[] = {
     "\xe5\x8f\x96\xe6\xb6\x88",  // 取消
 };
 
-// Reports an explicit negation marker in raw text. Stopword filtering drops
-// "not"/"no", so polarity must be read from the original. Used only to tell a
-// near-identical re-statement from its negation, never in the >= 0.7 conflict
-// scan: bare "not" in scientific prose must not force CONFLICT.
+// Reports an explicit English negation marker in raw text. Stopword filtering
+// drops "not"/"no", so polarity must be read from the original. Used only to
+// tell a near-identical re-statement from its negation, never in the >= 0.7
+// conflict scan: bare "not" in scientific prose must not force CONFLICT.
+//
+// Markers are whole words by Unicode boundaries ("Noté" is not one), and both
+// common apostrophes form the contraction. Single CJK characters cannot
+// establish negation: 非常 and 未来, for example, are not negative.
 static bool has_negation(std::string_view text) {
   std::string word;
-  const auto is_marker = [](const std::string& w) {
-    return w == "not" || w == "no" || w == "never" || w == "cannot" || w == "without" || w == "none";
+  bool after_n_apostrophe = false; // the previous word ended in n' or n’
+  const auto is_marker = [&] {
+    return word == "not" || word == "no" || word == "never" || word == "cannot" || word == "without" ||
+           word == "none" || (after_n_apostrophe && word == "t");
   };
-  std::string lower;
-  lower.reserve(text.size());
-  for (unsigned char c : text) {
-    c = static_cast<unsigned char>(std::tolower(c));
-    lower.push_back(static_cast<char>(c));
-    if (c == '_' || std::isalnum(c)) {
-      word.push_back(static_cast<char>(c));
-    } else {
-      if (is_marker(word)) {
-        return true;
+  for (size_t i = 0; i < text.size();) {
+    const size_t start = i;
+    uint32_t cp = 0;
+    utf8_next(text, i, cp);
+    if (cp == '_' || unicode_class(cp) != UnicodeClass::other) {
+      if (cp < 128) {
+        word.push_back(static_cast<char>(std::tolower(static_cast<int>(cp))));
+      } else {
+        word.append(text.substr(start, i - start));
       }
-      word.clear();
+      continue;
     }
-  }
-  if (is_marker(word)) {
-    return true;
-  }
-  for (const char* marker : {"n't", "不", "没", "无", "非", "未"}) {
-    if (lower.find(marker) != std::string::npos) {
+    if (is_marker()) {
       return true;
     }
+    after_n_apostrophe = (cp == '\'' || cp == 0x2019) && !word.empty() && word.back() == 'n';
+    word.clear();
   }
-  return false;
+  return is_marker();
 }
 
 // Thresholds: low sim → ADD; negation → CONFLICT; very high → DUPLICATE; else UPDATE.
