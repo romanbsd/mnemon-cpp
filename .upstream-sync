@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=216f9815a0034be88b258d731359485321885411
-last_sha_subject=feat(cli): add npm-managed distribution and updates
-last_sha_date=2026-09-05T02:17:52+08:00
+last_sha=b95807ec90509e1fa9044073bf625ef23c75ca21
+last_sha_subject=fix(embed): honor proxy env for non-loopback endpoints
+last_sha_date=2026-09-08T10:27:55-07:00
