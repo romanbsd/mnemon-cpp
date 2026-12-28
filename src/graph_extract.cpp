@@ -104,7 +104,7 @@ static bool looks_like_path(std::string_view s) {
   return false;
 }
 
-std::vector<std::string> extract_entities(std::string_view text_sv) {
+std::vector<std::string> extract_entities(std::string_view text_sv, bool guess_acronyms) {
   std::string text(text_sv);
   std::unordered_set<std::string> seen;
   std::vector<std::string> out;
@@ -134,7 +134,9 @@ std::vector<std::string> extract_entities(std::string_view text_sv) {
     }
   };
   add_matches(re_camel, 1);
-  add_matches(re_caps, 1);
+  if (guess_acronyms) {
+    add_matches(re_caps, 1);
+  }
   add_matches(re_path, 1);
   add_matches(re_url, 0);
   add_matches(re_mention, 1);
@@ -179,8 +181,9 @@ std::vector<std::string> resolve_entities(std::string_view content,
 }
 
 std::vector<std::string> extract_entities_indexed(std::string_view text_sv,
-                                                   const std::unordered_set<std::string>& known_entities) {
-  auto entities = extract_entities(text_sv);
+                                                   const std::unordered_set<std::string>& known_entities,
+                                                   bool guess_acronyms) {
+  auto entities = extract_entities(text_sv, guess_acronyms);
   if (known_entities.empty()) {
     return entities;
   }
@@ -224,6 +227,17 @@ std::vector<std::string> resolve_entities_indexed(std::string_view content,
     return extract_entities_indexed(content, known_entities);
   }
   return merge_entities(provided, extract_entities_indexed(content, known_entities));
+}
+
+std::vector<std::string> resolve_entities_with_model(std::string_view content,
+                                                     const std::vector<std::string>& provided,
+                                                     const std::string& mode,
+                                                     const std::unordered_set<std::string>& known_entities,
+                                                     const std::optional<std::vector<std::string>>& model_entities) {
+  if (!model_entities || !relies_on_extraction(mode, provided)) {
+    return resolve_entities_indexed(content, provided, mode, known_entities);
+  }
+  return merge_entities(*model_entities, extract_entities_indexed(content, known_entities, false));
 }
 
 } // namespace mnemon::graph_eng

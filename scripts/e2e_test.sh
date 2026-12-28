@@ -1075,6 +1075,43 @@ OUT=$($M --data-dir "$TESTDIR9" remember --no-diff "test" --cat fact --imp 3 --e
 assert_contains "invalid entity mode rejected" "$OUT" "invalid entity mode"
 
 # ══════════════════════════════════════════════════════════════════════
+banner "Opt-in entity extraction model"
+# ══════════════════════════════════════════════════════════════════════
+
+EXTRACTDIR="$TESTDATA/extract"
+start_mock "$EXTRACTDIR"
+EXTRACT_TEXT="CEO Jane Rivera of the Acme Foundation approved docs/plan.md"
+extract() { MNEMON_EXTRACT_MODEL=clairic MNEMON_EXTRACT_API_KEY=k-secret MNEMON_EXTRACT_ENDPOINT="$MOCK/$1" $M --data-dir "$EXTRACTDIR/$1" "${@:2}" 2>"$EXTRACTDIR/err"; }
+
+step "remember — model names replace the acronym guess"
+OUT=$(extract extract remember --no-diff "$EXTRACT_TEXT" --cat fact)
+assert_jq "real names and exact paths" "$OUT" '.entities | sort | join("|")' 'Acme Foundation|Jane Rivera|docs/plan.md'
+assert_jq "request names the model and carries the memory" "$(tail -1 "$EXTRACTDIR/requests")" '.body | .model + "|" + .state + "|" + .fields.entities.type' "clairic|$EXTRACT_TEXT|list"
+OUT=$(extract extract remember --no-diff "$EXTRACT_TEXT" --cat fact --entities zebra)
+assert_jq "given entities skip the model" "$OUT" '.entities | contains(["zebra", "CEO"])' 'true'
+extract extract recall "Jane Rivera" > /dev/null
+assert_jq "one request in all" "$(wc -l < "$EXTRACTDIR/requests")" '.' '1'
+
+step "a failing model warns once and falls back"
+OUT=$(extract missing remember --no-diff "$EXTRACT_TEXT" --cat fact)
+assert_jq "heuristic entities" "$OUT" '.entities | sort | join("|")' 'CEO|docs/plan.md'
+assert_jq "warning keeps provider text out" "$(jq -Rs . < "$EXTRACTDIR/err")" '.' 'warning: entity extraction unavailable, using heuristic extraction: extraction server returned status 404'
+cat > "$EXTRACTDIR/draft.json" <<'EOF'
+{"schema_version": "1", "insights": [
+  {"content": "Jane Rivera joined the Acme Foundation", "category": "fact", "importance": 3},
+  {"content": "Zebra deploys to staging-east", "category": "fact", "importance": 3}]}
+EOF
+: > "$EXTRACTDIR/requests"
+extract missing import "$EXTRACTDIR/draft.json" > /dev/null
+assert_jq "import stops asking after a failure" "$(wc -l < "$EXTRACTDIR/requests")" '.' '1'
+assert_jq "import warns once" "$(grep -c 'entity extraction unavailable' "$EXTRACTDIR/err")" '.' '1'
+extract extract import "$EXTRACTDIR/draft.json" > /dev/null
+assert_contains "import uses the model" "$(extract extract search joined | jq -r '.[0].id' | xargs $M --data-dir "$EXTRACTDIR/extract" show)" "Acme Foundation"
+OUT=$(MNEMON_EXTRACT_MODEL=clairic $M --data-dir "$EXTRACTDIR/none" remember --no-diff "plain note" 2>&1 >/dev/null)
+assert_contains "model without endpoint" "$OUT" "warning: entity extraction disabled: MNEMON_EXTRACT_MODEL is set but MNEMON_EXTRACT_ENDPOINT is not"
+stop_mock
+
+# ══════════════════════════════════════════════════════════════════════
 banner "Milestone 10: Auto-Prune Lifecycle"
 # ══════════════════════════════════════════════════════════════════════
 
