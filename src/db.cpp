@@ -1122,22 +1122,38 @@ std::vector<std::string> Database::auto_prune_with_result(int max_insights,
 // the file and makes a cold recall read at random-I/O speed. VACUUM restores
 // table order; it needs an exclusive lock and briefly doubles disk usage.
 std::pair<int64_t, int64_t> Database::compact() {
-  const auto run = [&](const char* what, const char* sql) {
+  if (readonly_) {
+    throw std::runtime_error("compact: database is read-only");
+  }
+  // A blocked checkpoint is reported in the result row, not as an error.
+  const auto checkpoint = [&] {
+    Statement st(db_, "PRAGMA wal_checkpoint(TRUNCATE)");
+    st.step();
+    if (st.column_int(0) != 0) {
+      throw std::runtime_error("database busy: checkpointed " + std::to_string(st.column_int(2)) + " of " +
+                               std::to_string(st.column_int(1)) +
+                               " WAL frames; retry after active transactions finish");
+    }
+  };
+  const auto run = [](const char* what, const auto& step) {
     try {
-      exec_sql(sql);
+      step();
     } catch (const std::exception& e) {
       throw std::runtime_error(std::string(what) + ": " + e.what());
     }
   };
-  const auto size = [&]() -> int64_t {
+  const auto size = [&] {
     std::error_code ec;
     const auto n = fs::file_size(sqlite3_db_filename(db_, "main"), ec);
-    return ec ? 0 : static_cast<int64_t>(n);
+    if (ec) {
+      throw std::runtime_error("stat database: " + ec.message());
+    }
+    return static_cast<int64_t>(n);
   };
-  run("checkpoint", "PRAGMA wal_checkpoint(TRUNCATE)");
+  run("checkpoint", checkpoint);
   const int64_t before = size();
-  run("vacuum", "VACUUM");
-  run("checkpoint", "PRAGMA wal_checkpoint(TRUNCATE)");
+  run("vacuum", [&] { exec_sql("VACUUM"); });
+  run("vacuum completed but checkpoint failed", checkpoint);
   return {before, size()};
 }
 
