@@ -197,6 +197,7 @@ if(BUILD_TESTING)
     tests/zcode_hooks_test.cpp
     tests/db_test.cpp
     tests/recall_test.cpp
+    tests/intent_test.cpp
     src/recall.cpp
     src/intent.cpp
     src/zcode_hooks.cpp

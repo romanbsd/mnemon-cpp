@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=e5638be320fc1180466350584160ca7522bf2e29
-last_sha_subject=fix: retain conflicting memories during draft import
-last_sha_date=2026-09-15T01:53:46+08:00
+last_sha=ea3a325b9ec36cd12dd0d5f0a93aa233c4aee87d
+last_sha_subject=feat: recognize multilingual recall intent
+last_sha_date=2026-09-15T01:54:53+08:00
