@@ -1806,6 +1806,20 @@ DRAFTEOF
 OUT=$($M --data-dir "$IMPORT_DIR" import "$IMPORT_DIR/bad_cat.json" 2>&1 || true)
 assert_contains "invalid category error" "$OUT" "category"
 
+banner "Import keeps conflicting memories"
+CONFDIR="$TESTDATA/import_conflict"
+import_one() {
+  jq -n --arg c "$1" '{schema_version: "1", insights: [{content: $c, importance: 5}]}' > "$CONFDIR/one.json"
+  MNEMON_EMBED_ENDPOINT="http://127.0.0.1:1" $M --data-dir "$CONFDIR" import "$CONFDIR/one.json"
+}
+mkdir -p "$CONFDIR"
+import_one "Production deployment supports Python services" > /dev/null
+OUT=$(import_one "Production deployment no longer supports Python services")
+assert_jq "conflicting import is added" "$OUT" '.results[0].action' 'added'
+assert_jq "both sides of the conflict stay" "$($M --data-dir "$CONFDIR" status)" '.total_insights' '2'
+OUT=$(import_one "Production deployment supports Python services")
+assert_jq "exact duplicate is still skipped" "$OUT" '.results[0].action' 'skipped'
+
 banner "Milestone 13: Privacy-Safe Memory Receipts"
 RECEIPT_DIR="$TESTDATA/receipt"
 mkdir -p "$RECEIPT_DIR"
