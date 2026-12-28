@@ -239,7 +239,7 @@ CREATE TABLE edges (
   REQUIRE(sqlite3_open(dbpath.c_str(), &verify) == SQLITE_OK);
   CHECK(count_rows(verify, "SELECT COUNT(*) FROM edges") == 1); // copied verbatim, no probe left behind
   CHECK(count_rows(verify, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='edges' "
-                           "AND name LIKE 'idx_edges_%'") == 5);
+                           "AND name LIKE 'idx_edges_%'") == 6);
   CHECK(sqlite3_exec(verify, "INSERT INTO edges VALUES ('x','y','supersedes',1,'{}','2026-01-01T00:00:00Z')", nullptr,
                      nullptr, nullptr) == SQLITE_OK);
   const int rootpage = count_rows(verify, "SELECT rootpage FROM sqlite_master WHERE name='edges'");
@@ -291,4 +291,47 @@ TEST_CASE("compact drops free pages") {
   CHECK(after < before);
   CHECK(count_rows(raw, "PRAGMA freelist_count") == 0);
   sqlite3_close(raw);
+}
+
+// Upstream 1648e886.
+TEST_CASE("covering edge indexes replace the single-column ones") {
+  TempDir dir;
+  const std::string dbpath = dir.string() + "/mnemon.db";
+  Database::open_readwrite(dir.string()).reset();
+  sqlite3* raw = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &raw) == SQLITE_OK);
+  exec_or_fail(raw, "CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);"
+                    "CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)"); // an older store
+  Database::open_readwrite(dir.string()).reset();
+  CHECK(count_rows(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                        "AND name IN ('idx_edges_source','idx_edges_target')") == 0);
+  CHECK(count_rows(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                        "('idx_edges_source_cover','idx_edges_target_cover','idx_edges_supersedes')") == 3);
+  sqlite3_close(raw);
+}
+
+TEST_CASE("neighbor edges come from both directions, heaviest first") {
+  TempDir dir;
+  auto db = Database::open_readwrite(dir.string());
+  for (const char* id : {"a", "b", "c", "d"}) {
+    db->insert_insight(make_insight(id));
+  }
+  const auto link = [&](const char* from, const char* to, EdgeType type, double weight) {
+    Edge e;
+    e.source_id = from;
+    e.target_id = to;
+    e.edge_type = type;
+    e.weight = weight;
+    e.created_at = time_util::now_utc();
+    db->insert_edge(e);
+  };
+  link("a", "b", EdgeType::semantic, 0.2);
+  link("c", "a", EdgeType::causal, 0.9);
+  link("a", "d", EdgeType::entity, 0.5);
+  link("a", "a", EdgeType::entity, 0.1);
+  std::string got;
+  for (const auto& e : db->get_neighbor_edges("a")) {
+    got += e.source_id + ">" + e.target_id + " ";
+  }
+  CHECK(got == "c>a a>d a>b a>a ");
 }

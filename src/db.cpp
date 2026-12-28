@@ -274,6 +274,9 @@ static void exec_begin_immediate_with_retry(sqlite3* db) {
   }
 }
 
+// Cold reads skip a syscall and a copy per page.
+static constexpr const char* kMmapPragma = "PRAGMA mmap_size=268435456;";
+
 std::unique_ptr<Database> Database::open_readwrite(const std::string& data_dir) {
   fs::create_directories(data_dir);
   std::string dbpath = (fs::path(data_dir) / "mnemon.db").string();
@@ -281,6 +284,7 @@ std::unique_ptr<Database> Database::open_readwrite(const std::string& data_dir) 
   auto db = std::unique_ptr<Database>(new Database(h, dbpath, false));
   db->exec_sql("PRAGMA journal_mode=WAL;");
   db->exec_sql("PRAGMA foreign_keys=ON;");
+  db->exec_sql(kMmapPragma);
   db->migrate();
   return db;
 }
@@ -294,6 +298,7 @@ std::unique_ptr<Database> Database::open_readonly(const std::string& data_dir) {
   sqlite3* h = open_sqlite(uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "open readonly database");
   auto db = std::unique_ptr<Database>(new Database(h, dbpath.string(), true));
   db->exec_sql("PRAGMA foreign_keys=ON;");
+  db->exec_sql(kMmapPragma);
   return db;
 }
 
@@ -359,8 +364,6 @@ void Database::rebuild_edges_table() {
       ")");
   exec_sql("INSERT INTO edges SELECT * FROM edges_old");
   exec_sql("DROP TABLE edges_old");
-  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id)");
-  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)");
   exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(edge_type)");
   exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, edge_type)");
   exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, edge_type)");
@@ -473,8 +476,6 @@ CREATE INDEX IF NOT EXISTS idx_insights_importance  ON insights(importance);
 CREATE INDEX IF NOT EXISTS idx_insights_created     ON insights(created_at);
 CREATE INDEX IF NOT EXISTS idx_insights_deleted     ON insights(deleted_at);
 CREATE INDEX IF NOT EXISTS idx_insights_source      ON insights(source);
-CREATE INDEX IF NOT EXISTS idx_edges_source         ON edges(source_id);
-CREATE INDEX IF NOT EXISTS idx_edges_target         ON edges(target_id);
 CREATE INDEX IF NOT EXISTS idx_edges_type           ON edges(edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_source_type    ON edges(source_id, edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_target_type    ON edges(target_id, edge_type);
@@ -521,6 +522,17 @@ END)SQL");
   exec_sql("CREATE INDEX IF NOT EXISTS idx_prune_age_candidates ON insights(deleted_at, importance, access_count, stored_at, effective_importance)");
 
   migrate_edge_types();
+
+  // Recall reads every edge of each visited node. The covering indexes answer
+  // that without touching the table and replace the single-column ones; the
+  // partial index holds only supersedes edges for recall's staleness check.
+  // Runs after migrate_edge_types because a table rebuild drops the indexes.
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_source_cover ON edges(source_id, target_id, edge_type, weight)");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_target_cover ON edges(target_id, source_id, edge_type, weight)");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_supersedes ON edges(target_id, source_id) "
+           "WHERE edge_type = 'supersedes'");
+  exec_sql("DROP INDEX IF EXISTS idx_edges_source");
+  exec_sql("DROP INDEX IF EXISTS idx_edges_target");
 
   // Legacy content used category "narrative"; soft-delete those rows (no longer a valid category).
   Statement st(db_, "SELECT COUNT(*) FROM insights WHERE category = 'narrative' AND deleted_at IS NULL");
@@ -1297,6 +1309,30 @@ std::vector<Edge> Database::get_edges_by_node(const std::string& node_id) {
   st.bind_text(2, node_id);
   st.bind_text(3, node_id);
   return scan_edge_rows(st);
+}
+
+std::vector<Edge> Database::get_neighbor_edges(const std::string& node_id) {
+  Statement st(db_, "SELECT source_id, target_id, edge_type, weight FROM edges WHERE source_id = ? "
+                    "UNION ALL "
+                    "SELECT source_id, target_id, edge_type, weight FROM edges WHERE target_id = ? AND source_id != ? "
+                    "ORDER BY weight DESC, source_id, target_id, edge_type");
+  st.bind_text(1, node_id);
+  st.bind_text(2, node_id);
+  st.bind_text(3, node_id);
+  std::vector<Edge> edges;
+  while (st.step()) {
+    const auto type = parse_edge_type(st.column_text(2));
+    if (!type) {
+      throw std::runtime_error("bad edge type");
+    }
+    Edge e;
+    e.source_id = st.column_text(0);
+    e.target_id = st.column_text(1);
+    e.edge_type = *type;
+    e.weight = st.column_double(3);
+    edges.push_back(std::move(e));
+  }
+  return edges;
 }
 
 std::vector<Edge> Database::get_edges_by_node_and_type(const std::string& node_id, EdgeType t) {
