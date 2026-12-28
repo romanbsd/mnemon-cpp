@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <queue>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -449,11 +450,12 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
     w_gr = kRerankGrN;
   }
 
-  // Failing to look this up is not fatal: a superseded row then ranks normally.
+  // A failed lookup must not serve corrected content without its marker.
   std::unordered_set<std::string> superseded;
   try {
     superseded = db.get_superseded_ids();
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string("lookup superseded insights: ") + e.what());
   }
 
   std::vector<RecallResult> results;
