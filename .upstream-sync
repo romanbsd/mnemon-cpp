@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=f4745d0572130a69a31e0d78ccdd96127d77bd12
-last_sha_subject=fix(memory): verify embedding models and report recall fallback
-last_sha_date=2026-10-27T03:17:58+08:00
+last_sha=5203a925eda116c32230edaa0e1b97aa09bda59e
+last_sha_subject=feat(setup): add Alma target
+last_sha_date=2026-10-31T19:50:18+08:00
