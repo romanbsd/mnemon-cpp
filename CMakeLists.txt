@@ -94,6 +94,19 @@ add_custom_command(
   VERBATIM
 )
 
+# --- Embedded web workspace (built frontend, vendored under web/dist/) ---
+file(GLOB_RECURSE WEB_DIST CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/web/dist/*")
+set(WEB_GEN_CPP "${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp")
+add_custom_command(
+  OUTPUT ${WEB_GEN_CPP}
+  COMMAND ${Python3_EXECUTABLE}
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_web_assets.py"
+          "${CMAKE_CURRENT_SOURCE_DIR}/web/dist" "${WEB_GEN_CPP}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_web_assets.py"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_embedded_assets.py" ${WEB_DIST}
+  VERBATIM
+)
+
 # --- SQLite amalgamation ---
 set(SQLITE_VERSION 3530100)
 set(SQLITE_ZIP "${CMAKE_BINARY_DIR}/sqlite-amalgamation-${SQLITE_VERSION}.zip")
@@ -169,8 +182,11 @@ add_executable(mnemon
   src/zcode_hooks.cpp
   src/yaml_lite.cpp
   src/viz.cpp
+  src/web.cpp
+  src/web_store.cpp
   src/commands.cpp
   ${EMBED_GEN_CPP}
+  ${WEB_GEN_CPP}
 )
 target_include_directories(mnemon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(mnemon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
