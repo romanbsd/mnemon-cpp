@@ -23,6 +23,40 @@ static const char* kNeg[] = {
     "\xe5\x8f\x96\xe6\xb6\x88",  // 取消
 };
 
+// Reports an explicit negation marker in raw text. Stopword filtering drops
+// "not"/"no", so polarity must be read from the original. Used only to tell a
+// near-identical re-statement from its negation, never in the >= 0.7 conflict
+// scan: bare "not" in scientific prose must not force CONFLICT.
+static bool has_negation(std::string_view text) {
+  std::string word;
+  const auto is_marker = [](const std::string& w) {
+    return w == "not" || w == "no" || w == "never" || w == "cannot" || w == "without" || w == "none";
+  };
+  std::string lower;
+  lower.reserve(text.size());
+  for (unsigned char c : text) {
+    c = static_cast<unsigned char>(std::tolower(c));
+    lower.push_back(static_cast<char>(c));
+    if (c == '_' || std::isalnum(c)) {
+      word.push_back(static_cast<char>(c));
+    } else {
+      if (is_marker(word)) {
+        return true;
+      }
+      word.clear();
+    }
+  }
+  if (is_marker(word)) {
+    return true;
+  }
+  for (const char* marker : {"n't", "不", "没", "无", "非", "未"}) {
+    if (lower.find(marker) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Thresholds: low sim → ADD; negation → CONFLICT; very high → DUPLICATE; else UPDATE.
 static DiffSuggestion classify_suggestion(double token_sim, double similarity, std::string_view new_text,
                                           std::string_view old_text) {
@@ -35,11 +69,18 @@ static DiffSuggestion classify_suggestion(double token_sim, double similarity, s
   // classified DUPLICATE — a skip would silently drop the new content.
   bool is_extension = new_text.size() > old_text.size() + old_text.size() / 4;
 
+  // "X is allowed" and "X is not allowed" tokenize identically. A polarity
+  // mismatch on a near-verbatim re-statement is a contradiction to surface
+  // (CONFLICT keeps both), never a duplicate to skip.
+  const auto restatement = [&] {
+    return has_negation(new_text) != has_negation(old_text) ? DiffSuggestion::Conflict : DiffSuggestion::Duplicate;
+  };
+
   // Near-verbatim re-statement measured by TOKENS (not just embeddings) is a
   // duplicate no matter what vocabulary it contains. Checked before the
   // negation scan so a text can never "conflict" with a copy of itself.
   if (token_sim > 0.9 && !is_extension) {
-    return DiffSuggestion::Duplicate;
+    return restatement();
   }
 
   // Only check conflict signals when texts are substantially similar.
@@ -61,7 +102,7 @@ static DiffSuggestion classify_suggestion(double token_sim, double similarity, s
     }
   }
   if (similarity > 0.9 && !is_extension) {
-    return DiffSuggestion::Duplicate;
+    return restatement();
   }
   return DiffSuggestion::Update;
 }

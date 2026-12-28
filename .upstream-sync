@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=b95807ec90509e1fa9044073bf625ef23c75ca21
-last_sha_subject=fix(embed): honor proxy env for non-loopback endpoints
-last_sha_date=2026-09-08T10:27:55-07:00
+last_sha=4c31eb89d0a602ca37d75a3008ed7d3613b35930
+last_sha_subject=fix: treat a negated re-statement as a conflict, not a duplicate
+last_sha_date=2026-09-12T20:09:21+08:00
