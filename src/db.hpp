@@ -84,7 +84,9 @@ public:
   const std::string& path() const { return path_; }
   bool is_readonly() const noexcept { return readonly_; }
 
-  void in_transaction(std::function<void()> fn);
+  // busy_attempts bounds how often a locked database is retried; each attempt
+  // waits out the busy timeout. 0 means the default.
+  void in_transaction(std::function<void()> fn, int busy_attempts = 0);
 
   void insert_insight(const Insight& i);
   std::optional<Insight> get_insight_by_id(const std::string& id);
@@ -145,6 +147,10 @@ public:
   std::vector<Insight> get_active_insights_by_source_ordered(const std::string& source);
 
   void log_op(const std::string& operation, const std::string& insight_id, const std::string& detail);
+  // Records one read's access counts and operation in one transaction. If another
+  // writer holds the lock past one busy timeout, warns and skips them.
+  void log_read(const std::string& operation, const std::string& insight_id, const std::string& detail,
+                const std::vector<std::string>& ids);
   // Durable variant of log_op: appends one op and throws on failure (or when the
   // db is read-only). Use for destructive transitions whose state change and
   // audit evidence must commit or roll back together, inside the same tx.

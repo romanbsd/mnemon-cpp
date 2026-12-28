@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=dd65e84b989d8336f214a8419390abb8bf9b51d5
-last_sha_subject=feat(memory): triage recalled IDs against used and skipped examples
-last_sha_date=2026-12-17T10:11:49+08:00
+last_sha=fe2cb4aadbf9ab44820d6d148fe38d937fcc4b3f
+last_sha_subject=fix(memory): group read metadata in one SQLite transaction
+last_sha_date=2026-12-21T00:37:05+08:00

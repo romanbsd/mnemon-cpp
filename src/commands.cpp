@@ -678,10 +678,11 @@ int run_mnemon(int argc, char** argv) {
       qf.source = rec_source;
       qf.limit = rec_limit;
       auto results = db->query_insights(qf);
+      std::vector<std::string> ids;
       for (const auto& r : results) {
-        db->increment_access_count(r.id);
+        ids.push_back(r.id);
       }
-      db->log_op("recall:basic", "", "q=" + rec_query + " hits=" + std::to_string(results.size()));
+      db->log_read("recall:basic", "", "q=" + rec_query + " hits=" + std::to_string(results.size()), ids);
       if (rec_brief) {
         nlohmann::json brief = nlohmann::json::array();
         for (const auto& i : results) {
@@ -732,10 +733,11 @@ int run_mnemon(int argc, char** argv) {
     auto resp =
         mnemon::search_engine::intent_aware_recall(*db, rec_query, qvec, qents, rec_limit, ov,
                                                    {.category = rec_cat, .source = rec_source});
+    std::vector<std::string> ids;
     for (const auto& r : resp.results) {
-      db->increment_access_count(r.insight.id);
+      ids.push_back(r.insight.id);
     }
-    db->log_op("recall", "", "q=" + rec_query + " hits=" + std::to_string(resp.results.size()));
+    db->log_read("recall", "", "q=" + rec_query + " hits=" + std::to_string(resp.results.size()), ids);
     if (rec_verbose) {
       nlohmann::json out;
       nlohmann::json rj = nlohmann::json::array();
@@ -809,10 +811,11 @@ int run_mnemon(int argc, char** argv) {
     auto db = open_db();
     auto all = db->get_all_active_insights();
     auto scored = mnemon::search_engine::keyword_search(all, sea_q, sea_limit);
-    for (const auto& s : scored) {
-      db->increment_access_count(s.insight.id);
+    std::vector<std::string> ids;
+    for (const auto& r : scored) {
+      ids.push_back(r.insight.id);
     }
-    db->log_op("search", "", "q=" + sea_q + " hits=" + std::to_string(scored.size()));
+    db->log_read("search", "", "q=" + sea_q + " hits=" + std::to_string(scored.size()), ids);
     if (sea_brief) {
       nlohmann::json brief = nlohmann::json::array();
       for (const auto& s : scored) {
@@ -850,8 +853,7 @@ int run_mnemon(int argc, char** argv) {
     if (!ins) {
       throw std::runtime_error("insight " + show_id + " not found");
     }
-    db->increment_access_count(ins->id);
-    db->log_op("show", ins->id, "full insight");
+    db->log_read("show", ins->id, "full insight", {ins->id});
     print_json(mnemon::insight_to_json(*ins));
   });
 
