@@ -2059,6 +2059,28 @@ else
   fail "pi mnemon.ts exists" "(not found: $PI_SETUP_DIR/.pi/extensions/mnemon.ts)"
 fi
 
+step "pi — global directory override and its own prompt files"
+PI_HOME="$TESTDATA/setup_pi_home"
+mkdir -p "$PI_HOME"
+pi_global() { HOME="$PI_HOME" MNEMON_DATA_DIR="$PI_HOME/data" PI_CODING_AGENT_DIR="$1" CLAUDE_CONFIG_DIR= $M setup --target "$2" --yes --global 2>&1 || true; }
+for override in "" "~/custom agent" "$PI_HOME/absolute agent"; do
+  case "$override" in
+    "") want="$PI_HOME/.pi/agent" ;;
+    "~/"*) want="$PI_HOME/${override#\~/}" ;;
+    *) want="$override" ;;
+  esac
+  pi_global "$override" pi > /dev/null
+  assert_contains "pi global dir '$override'" "$(ls "$want/extensions" 2>&1)" "mnemon.ts"
+done
+pi_global "" claude-code > /dev/null
+for pair in guide.md:claude/guide.md skill.md:claude/SKILL.md pi/guide.md:pi/guide.md pi/skill.md:pi/SKILL.md; do
+  if cmp -s "$PI_HOME/data/prompt/${pair%%:*}" "$PROJECT_DIR/setup_assets/${pair##*:}"; then
+    pass "prompt/${pair%%:*} matches its host" "(identical)"
+  else
+    fail "prompt/${pair%%:*} matches its host" "(differs from ${pair##*:})"
+  fi
+done
+
 step "setup --target bogus error mentions pi"
 OUT=$($M --data-dir "$PI_SETUP_DIR" setup --target bogus 2>&1 || true)
 assert_contains "error mentions pi" "$OUT" "pi"
