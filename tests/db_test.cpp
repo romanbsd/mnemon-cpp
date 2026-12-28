@@ -505,3 +505,31 @@ TEST_CASE("rewiring a chain keeps an explicit link and adds no self edge") {
   CHECK((edges[0].source_id == "newest" && edges[0].target_id == "oldest"));
   CHECK(edges[0].metadata.at("reason") == "explicit");
 }
+
+// Upstream 6a7f6da4.
+TEST_CASE("forget rolls back when rewiring a chain fails") {
+  for (const std::string event : {"INSERT", "DELETE"}) {
+    INFO(event);
+    TempDir dir;
+    auto db = Database::open_readwrite(dir.string());
+    for (const char* id : {"oldest", "middle", "newest"}) {
+      db->insert_insight(make_insight(id));
+    }
+    supersede(*db, "middle", "oldest", "first");
+    supersede(*db, "newest", "middle", "second");
+    sqlite3* other = nullptr;
+    REQUIRE(sqlite3_open((dir.path / "mnemon.db").string().c_str(), &other) == SQLITE_OK);
+    const auto exec = [&](const std::string& sql) {
+      REQUIRE(sqlite3_exec(other, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    exec("CREATE TRIGGER reject_edge BEFORE " + event + " ON edges BEGIN SELECT RAISE(ABORT, 'edge failure'); END");
+    CHECK_THROWS(db->soft_delete_insight("middle"));
+    CHECK(db->get_insight_by_id("middle"));
+    CHECK(db->get_all_edges().size() == 2);
+    exec("DROP TRIGGER reject_edge");
+    sqlite3_close(other);
+    db->in_transaction([&] { db->soft_delete_insight("middle"); });
+    CHECK(db->get_all_edges().size() == 1);
+    CHECK(db->get_superseded_ids().contains("oldest"));
+  }
+}
