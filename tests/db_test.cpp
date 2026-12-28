@@ -205,3 +205,50 @@ CREATE TABLE oplog (
 
   sqlite3_close(verify);
 }
+
+// Upstream c64ae1ea: the edges CHECK is widened to admit 'supersedes', once.
+TEST_CASE("supersedes migration widens a four-type edges CHECK exactly once") {
+  TempDir dir;
+  std::string dbpath = dir.string() + "/mnemon.db";
+  Database::open_readwrite(dir.string()).reset();
+
+  // Put the table back to the pre-supersedes shape, with a dangling edge.
+  sqlite3* raw = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &raw) == SQLITE_OK);
+  exec_or_fail(raw, "PRAGMA foreign_keys=OFF");
+  exec_or_fail(raw, "DROP TABLE edges");
+  exec_or_fail(raw, R"SQL(
+CREATE TABLE edges (
+    source_id   TEXT NOT NULL,
+    target_id   TEXT NOT NULL,
+    edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity')),
+    weight      REAL DEFAULT 1.0,
+    metadata    TEXT DEFAULT '{}',
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (source_id, target_id, edge_type),
+    FOREIGN KEY (source_id) REFERENCES insights(id) ON DELETE CASCADE,
+    FOREIGN KEY (target_id) REFERENCES insights(id) ON DELETE CASCADE
+)
+)SQL");
+  exec_or_fail(raw, "INSERT INTO edges VALUES ('gone-a','gone-b','semantic',0.5,'{}','2026-01-01T00:00:00Z')");
+  sqlite3_close(raw);
+
+  Database::open_readwrite(dir.string()).reset();
+
+  sqlite3* verify = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &verify) == SQLITE_OK);
+  CHECK(count_rows(verify, "SELECT COUNT(*) FROM edges") == 1); // copied verbatim, no probe left behind
+  CHECK(count_rows(verify, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='edges' "
+                           "AND name LIKE 'idx_edges_%'") == 5);
+  CHECK(sqlite3_exec(verify, "INSERT INTO edges VALUES ('x','y','supersedes',1,'{}','2026-01-01T00:00:00Z')", nullptr,
+                     nullptr, nullptr) == SQLITE_OK);
+  const int rootpage = count_rows(verify, "SELECT rootpage FROM sqlite_master WHERE name='edges'");
+  sqlite3_close(verify);
+
+  // A second open must skip the rebuild: a rebuilt table moves to a new root page.
+  Database::open_readwrite(dir.string()).reset();
+  REQUIRE(sqlite3_open(dbpath.c_str(), &verify) == SQLITE_OK);
+  CHECK(count_rows(verify, "SELECT rootpage FROM sqlite_master WHERE name='edges'") == rootpage);
+  CHECK(count_rows(verify, "SELECT COUNT(*) FROM edges WHERE source_id LIKE '__probe_%'") == 0);
+  sqlite3_close(verify);
+}

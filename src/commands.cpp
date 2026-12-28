@@ -326,6 +326,9 @@ static nlohmann::json recall_result_json(const mnemon::search_engine::RecallResu
                   {"entity", r.signals.entity},
                   {"similarity", r.signals.similarity},
                   {"graph", r.signals.graph}};
+  if (r.superseded) {
+    j["superseded"] = true;
+  }
   return j;
 }
 
@@ -435,6 +438,9 @@ static nlohmann::json compact_recall_result_json(const mnemon::search_engine::Re
   }
   j["confidence"] = confidence_label(rounded);
   j["score"] = rounded;
+  if (r.superseded) {
+    j["superseded"] = true;
+  }
   return j;
 }
 

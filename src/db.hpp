@@ -128,6 +128,8 @@ public:
   std::vector<std::string> find_insights_with_entity(const std::string& entity, const std::string& exclude_id,
                                                      int limit);
   std::unordered_set<std::string> load_known_entities();
+  // Every insight that is the target of at least one 'supersedes' edge.
+  std::unordered_set<std::string> get_superseded_ids();
   std::vector<Edge> get_all_edges();
 
   void delete_edge(const std::string& source_id, const std::string& target_id, EdgeType edge_type);
@@ -145,7 +147,9 @@ private:
   explicit Database(sqlite3* h, std::string path, bool readonly);
 
   void migrate();
-  void migrate_remove_narrative_edges();
+  bool edges_admit_type(const char* edge_type);
+  void rebuild_edges_table();
+  void migrate_edge_types();
   void migrate_embeddings_to_float32();
   void exec_sql(const char* sql);
   static Insight scan_insight_row(Statement& st);

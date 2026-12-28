@@ -32,6 +32,10 @@ constexpr double kRerankKwN = 0.45;
 constexpr double kRerankEntN = 0.25;
 constexpr double kRerankGrN = 0.30;
 
+// Demotion for insights another insight claims to supersede. Not a filter: the
+// row stays reachable but stops outranking the content that replaced it.
+constexpr double kSupersededScoreFactor = 0.25;
+
 struct Trav {
   int beam{10};
   int depth{4};
@@ -445,12 +449,20 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
     w_gr = kRerankGrN;
   }
 
+  // Failing to look this up is not fatal: a superseded row then ranks normally.
+  std::unordered_set<std::string> superseded;
+  try {
+    superseded = db.get_superseded_ids();
+  } catch (const std::exception&) {
+  }
+
   std::vector<RecallResult> results;
   for (const auto& c : cands) {
     double final_score = w_kw * c.kw + w_ent * c.ent + w_sim * c.sim + w_gr * c.graph_n;
     RecallResult rr;
     rr.insight = c.ins;
-    rr.score = final_score;
+    rr.superseded = superseded.count(c.id) > 0;
+    rr.score = rr.superseded ? final_score * kSupersededScoreFactor : final_score;
     rr.intent = intent;
     rr.via = c.via;
     rr.signals.keyword = c.kw;

@@ -480,6 +480,27 @@ else
 fi
 
 # ══════════════════════════════════════════════════════════════════════
+banner "Supersedes edges demote replaced insights in recall"
+
+# ══════════════════════════════════════════════════════════════════════
+SUPDIR="$TESTDATA/supersedes"
+SUP_OLD=$(extract_id "$($M --data-dir "$SUPDIR" remember --no-diff "Gateway deploy port is 8080" --cat fact --imp 3)")
+SUP_NEW=$(extract_id "$($M --data-dir "$SUPDIR" remember --no-diff "Gateway deploy port moved to 9090" --cat fact --imp 3)")
+OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080" --verbose)
+assert_jq "stale insight leads before the link" "$OUT" '.results[0].insight.id' "$SUP_OLD"
+assert_jq "superseded key omitted when false" "$OUT" '[.results[] | has("superseded")] | any' 'false'
+SUP_BEFORE=$(echo "$OUT" | jq -r --arg id "$SUP_OLD" '.results[] | select(.insight.id==$id) | .score')
+
+OUT=$($M --data-dir "$SUPDIR" link "$SUP_NEW" "$SUP_OLD" --type supersedes --weight 1)
+assert_jq "link accepts supersedes" "$OUT" '.edge_type' 'supersedes'
+
+OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080" --verbose)
+assert_jq "stale insight flagged" "$OUT" ".results[] | select(.insight.id==\"$SUP_OLD\") | .superseded" 'true'
+assert_jq "stale insight score demoted" "$OUT" ".results[] | select(.insight.id==\"$SUP_OLD\") | .score < $SUP_BEFORE * 0.5" 'true'
+OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080")
+assert_jq "compact recall keeps the flag" "$OUT" ".results[] | select(.id==\"$SUP_OLD\") | .superseded" 'true'
+
+# ══════════════════════════════════════════════════════════════════════
 banner "Milestone 5: Semantic Edges (Claude-in-the-loop)"
 # ══════════════════════════════════════════════════════════════════════
 

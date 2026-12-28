@@ -311,67 +311,67 @@ static void add_column_ignore_dup(sqlite3* db, const char* stmt) {
   throw std::runtime_error(msg);
 }
 
-// Probe + migrate away from removed fifth edge type "narrative" (spec: four-graph MAGMA only).
+// Reports whether the edges CHECK constraint accepts edge_type, by inserting a
+// probe row that is always rolled back.
 //
-// Foreign key enforcement is disabled for both the probe and the rebuild.
-// PRAGMA foreign_keys is a no-op inside a transaction, so it is toggled around
-// one. The pool is a single connection, so it applies to the connection doing
-// the work.
+// Callers must have foreign keys disabled: the probe's endpoints don't exist, so
+// with enforcement on the insert fails on the FK and never tests the CHECK.
+// Random ids in a rolled-back transaction avoid a probe row colliding with
+// caller-supplied ids or surviving a crash mid-migration.
+bool Database::edges_admit_type(const char* edge_type) {
+  exec_sql("BEGIN");
+  const std::string sql = std::string("INSERT INTO edges VALUES ('__probe_'||hex(randomblob(8)),"
+                                      "'__probe_'||hex(randomblob(8)),'") +
+                          edge_type + "',0,'{}',datetime('now'))";
+  const int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr);
+  exec_sql("ROLLBACK");
+  return rc == SQLITE_OK;
+}
+
+// SQLite cannot alter a CHECK in place, so copy every row into a fresh table.
+// Orphaned edges are copied verbatim rather than filtered out: dropping them
+// would be a silent data deletion.
+void Database::rebuild_edges_table() {
+  exec_sql("ALTER TABLE edges RENAME TO edges_old");
+  exec_sql(
+      "CREATE TABLE edges ("
+      "source_id   TEXT NOT NULL,"
+      "target_id   TEXT NOT NULL,"
+      "edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity','supersedes')),"
+      "weight      REAL DEFAULT 1.0,"
+      "metadata    TEXT DEFAULT '{}',"
+      "created_at  TEXT NOT NULL,"
+      "PRIMARY KEY (source_id, target_id, edge_type),"
+      "FOREIGN KEY (source_id) REFERENCES insights(id) ON DELETE CASCADE,"
+      "FOREIGN KEY (target_id) REFERENCES insights(id) ON DELETE CASCADE"
+      ")");
+  exec_sql("INSERT INTO edges SELECT * FROM edges_old");
+  exec_sql("DROP TABLE edges_old");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id)");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(edge_type)");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, edge_type)");
+  exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, edge_type)");
+}
+
+// Bring the edges CHECK up to date: drop the removed 'narrative' type and admit
+// 'supersedes'. One rebuild covers both.
 //
-// The probe used to insert a fixed sentinel row whose endpoints don't exist;
-// with foreign_keys=ON that insert failed on the FK before the CHECK
-// constraint was even consulted, so the migration silently never ran. Random
-// ids in a rolled-back transaction avoid both that and a probe row surviving
-// a crash mid-migration and colliding with itself on the next open.
-//
-// The rebuild copies every row into a fresh table; a pre-existing dangling
-// edge (from a `.recover` after corruption, or any write made while
-// enforcement was off) would otherwise abort that copy on every open,
-// stranding the database permanently. Orphans are copied verbatim rather than
-// filtered out — dropping them would be a silent data deletion.
-void Database::migrate_remove_narrative_edges() {
+// Foreign keys are disabled around the probes and the rebuild (a dangling edge
+// must not abort the copy). The PRAGMA is a no-op inside a transaction, so it is
+// toggled outside one.
+void Database::migrate_edge_types() {
   exec_sql("PRAGMA foreign_keys=OFF");
   try {
-    exec_sql("BEGIN");
-    char* err = nullptr;
-    int rc = sqlite3_exec(db_,
-                          "INSERT INTO edges VALUES ('__probe_'||hex(randomblob(8)),"
-                          "'__probe_'||hex(randomblob(8)),'narrative',0,'{}',datetime('now'))",
-                          nullptr, nullptr, &err);
-    sqlite3_free(err);
-    exec_sql("ROLLBACK");
-    if (rc != SQLITE_OK) {
-      exec_sql("PRAGMA foreign_keys=ON");
-      return; // CHECK constraint already excludes narrative — nothing to do
+    const bool narrative = edges_admit_type("narrative");
+    if (narrative || !edges_admit_type("supersedes")) {
+      in_transaction([&] {
+        if (narrative) {
+          exec_sql("DELETE FROM edges WHERE edge_type = 'narrative'");
+        }
+        rebuild_edges_table();
+      });
     }
-  } catch (...) {
-    exec_sql("PRAGMA foreign_keys=ON");
-    throw;
-  }
-  try {
-    in_transaction([&] {
-      // The rolled-back probe leaves no row behind, but real legacy data can
-      // still carry 'narrative' edges — drop those before the rebuild.
-      exec_sql("DELETE FROM edges WHERE edge_type = 'narrative'");
-      exec_sql("ALTER TABLE edges RENAME TO edges_old");
-      exec_sql(
-          "CREATE TABLE edges ("
-          "source_id   TEXT NOT NULL,"
-          "target_id   TEXT NOT NULL,"
-          "edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity')),"
-          "weight      REAL DEFAULT 1.0,"
-          "metadata    TEXT DEFAULT '{}',"
-          "created_at  TEXT NOT NULL,"
-          "PRIMARY KEY (source_id, target_id, edge_type),"
-          "FOREIGN KEY (source_id) REFERENCES insights(id) ON DELETE CASCADE,"
-          "FOREIGN KEY (target_id) REFERENCES insights(id) ON DELETE CASCADE"
-          ")");
-      exec_sql("INSERT INTO edges SELECT * FROM edges_old");
-      exec_sql("DROP TABLE edges_old");
-      exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id)");
-      exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)");
-      exec_sql("CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(edge_type)");
-    });
   } catch (...) {
     exec_sql("PRAGMA foreign_keys=ON");
     throw;
@@ -446,7 +446,7 @@ CREATE TABLE IF NOT EXISTS insights (
 CREATE TABLE IF NOT EXISTS edges (
     source_id   TEXT NOT NULL,
     target_id   TEXT NOT NULL,
-    edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity')),
+    edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity','supersedes')),
     weight      REAL DEFAULT 1.0,
     metadata    TEXT DEFAULT '{}',
     created_at  TEXT NOT NULL,
@@ -507,7 +507,7 @@ END)SQL");
   exec_sql("CREATE INDEX IF NOT EXISTS idx_prune_candidates ON insights(deleted_at, importance, access_count, effective_importance)");
   exec_sql("CREATE INDEX IF NOT EXISTS idx_prune_age_candidates ON insights(deleted_at, importance, access_count, stored_at, effective_importance)");
 
-  migrate_remove_narrative_edges();
+  migrate_edge_types();
 
   // Legacy content used category "narrative"; soft-delete those rows (no longer a valid category).
   Statement st(db_, "SELECT COUNT(*) FROM insights WHERE category = 'narrative' AND deleted_at IS NULL");
@@ -1313,6 +1313,15 @@ std::unordered_set<std::string> Database::load_known_entities() {
     }
   }
   return known;
+}
+
+std::unordered_set<std::string> Database::get_superseded_ids() {
+  Statement st(db_, "SELECT DISTINCT target_id FROM edges WHERE edge_type = 'supersedes'");
+  std::unordered_set<std::string> ids;
+  while (st.step()) {
+    ids.insert(st.column_text(0));
+  }
+  return ids;
 }
 
 std::vector<Edge> Database::get_all_edges() {

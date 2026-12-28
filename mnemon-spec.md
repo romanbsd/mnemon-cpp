@@ -160,7 +160,7 @@ CREATE TABLE IF NOT EXISTS insights (
 CREATE TABLE IF NOT EXISTS edges (
     source_id   TEXT NOT NULL,
     target_id   TEXT NOT NULL,
-    edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity')),
+    edge_type   TEXT NOT NULL CHECK(edge_type IN ('temporal','semantic','causal','entity','supersedes')),
     weight      REAL DEFAULT 1.0,
     metadata    TEXT DEFAULT '{}',
     created_at  TEXT NOT NULL,
@@ -291,7 +291,7 @@ Validation: any other value passed to `--cat` produces error `invalid category "
 |---|---|---|---|
 | SourceID | UUID string | `source_id` | `TEXT` (FK insights.id) |
 | TargetID | UUID string | `target_id` | `TEXT` (FK insights.id) |
-| EdgeType | enum: `temporal \| semantic \| causal \| entity` | `edge_type` | `TEXT` (CHECK constrained) |
+| EdgeType | enum: `temporal \| semantic \| causal \| entity \| supersedes` | `edge_type` | `TEXT` (CHECK constrained) |
 | Weight | float 0..1 | `weight` | `REAL` |
 | Metadata | map<string,string> | `metadata` | `TEXT` (JSON-encoded object) |
 | CreatedAt | RFC 3339 UTC | `created_at` | `TEXT` |
@@ -473,7 +473,7 @@ Output: JSON array of `{id, content, category, importance, tags, score}`. Score 
 
 | Flag | Default | Validation |
 |---|---|---|
-| `--type` | `semantic` | one of `temporal`, `semantic`, `causal`, `entity` |
+| `--type` | `semantic` | one of `temporal`, `semantic`, `causal`, `entity`, `supersedes` |
 | `--weight` | `0.5` | float 0..1 |
 | `--meta` | `""` | optional JSON object string; merged into edge metadata |
 
