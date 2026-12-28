@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=a8aa98ad5663f522443d97bf5cc09468fb185b12
-last_sha_subject=fix: decode ZCode hook input as UTF-8 on Windows
-last_sha_date=2026-10-03T18:39:52+08:00
+last_sha=1a321b8c2c8fe801989e8cf90eae563e91059283
+last_sha_subject=fix: support OpenCode v2 plugin lifecycle
+last_sha_date=2026-10-03T18:45:01+08:00
