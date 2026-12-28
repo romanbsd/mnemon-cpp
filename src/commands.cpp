@@ -904,7 +904,7 @@ int run_mnemon(int argc, char** argv) {
     require_writable_mode("link");
     auto et = mnemon::parse_edge_type(l_type);
     if (!et) {
-      throw CLI::ValidationError("invalid edge type \"" + l_type + "\"; valid: temporal, semantic, causal, entity");
+      throw CLI::ValidationError("invalid edge type \"" + l_type + "\"; valid: " + mnemon::kEdgeTypeNames);
     }
     if (l_weight < 0 || l_weight > 1.0) {
       std::ostringstream os;
@@ -938,7 +938,9 @@ int run_mnemon(int argc, char** argv) {
     mnemon::Edge e1{l_src, l_tgt, *et, l_weight, metadata, now};
     mnemon::Edge e2{l_tgt, l_src, *et, l_weight, metadata, now};
     db->insert_edge(e1);
-    db->insert_edge(e2);
+    if (!mnemon::is_directed(*et)) {
+      db->insert_edge(e2);
+    }
     std::ostringstream os;
     os.setf(std::ios::fixed);
     os.precision(2);

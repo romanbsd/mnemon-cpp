@@ -493,10 +493,13 @@ SUP_BEFORE=$(echo "$OUT" | jq -r --arg id "$SUP_OLD" '.results[] | select(.insig
 
 OUT=$($M --data-dir "$SUPDIR" link "$SUP_NEW" "$SUP_OLD" --type supersedes --weight 1)
 assert_jq "link accepts supersedes" "$OUT" '.edge_type' 'supersedes'
+OUT=$($M --data-dir "$SUPDIR" link "$SUP_NEW" "$SUP_OLD" --type bogus 2>&1 || true)
+assert_contains "link error lists every valid type" "$OUT" 'invalid edge type "bogus"; valid: causal, entity, semantic, supersedes, temporal'
 
 OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080" --verbose)
 assert_jq "stale insight flagged" "$OUT" ".results[] | select(.insight.id==\"$SUP_OLD\") | .superseded" 'true'
 assert_jq "stale insight score demoted" "$OUT" ".results[] | select(.insight.id==\"$SUP_OLD\") | .score < $SUP_BEFORE * 0.5" 'true'
+assert_jq "correction itself is not superseded" "$OUT" ".results[] | select(.insight.id==\"$SUP_NEW\") | has(\"superseded\")" 'false'
 OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080")
 assert_jq "compact recall keeps the flag" "$OUT" ".results[] | select(.id==\"$SUP_OLD\") | .superseded" 'true'
 
