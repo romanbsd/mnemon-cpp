@@ -802,6 +802,9 @@ int run_mnemon(int argc, char** argv) {
         }
         item["score"] = score;
         item["confidence"] = confidence_label(score);
+        if (r.superseded) {
+          item["superseded"] = true;
+        }
         brief.push_back(item);
       }
       print_json_compact(make_brief_response(brief, resp.meta.hint));

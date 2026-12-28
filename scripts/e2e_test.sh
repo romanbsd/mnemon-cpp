@@ -502,6 +502,9 @@ assert_jq "stale insight score demoted" "$OUT" ".results[] | select(.insight.id=
 assert_jq "correction itself is not superseded" "$OUT" ".results[] | select(.insight.id==\"$SUP_NEW\") | has(\"superseded\")" 'false'
 OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080")
 assert_jq "compact recall keeps the flag" "$OUT" ".results[] | select(.id==\"$SUP_OLD\") | .superseded" 'true'
+OUT=$($M --data-dir "$SUPDIR" recall "Gateway deploy port 8080" --brief)
+assert_jq "brief recall keeps the flag" "$OUT" ".results[] | select(.id==\"$SUP_OLD\") | .superseded" 'true'
+assert_jq "brief recall omits it on current results" "$OUT" ".results[] | select(.id==\"$SUP_NEW\") | has(\"superseded\")" 'false'
 OUT=$($M --data-dir "$SUPDIR" related "$SUP_NEW" --edge supersedes)
 assert_jq "related filters by supersedes" "$OUT" '.[0].via_edge_type' 'supersedes'
 OUT=$($M --data-dir "$SUPDIR" related "$SUP_NEW" --edge bogus 2>&1 || true)
