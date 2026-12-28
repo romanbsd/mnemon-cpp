@@ -719,6 +719,11 @@ int run_mnemon(int argc, char** argv) {
       } catch (...) {
         qvec.clear();
       }
+      if (qvec.empty()) {
+        std::cerr << "warning: query embedding failed for model " << nlohmann::json(oc.model).dump()
+                  << "; continuing without vector similarity (check --embed-model or MNEMON_EMBED_MODEL and run "
+                     "'mnemon embed --status')\n";
+      }
     }
     auto known_ents = db->load_known_entities();
     auto qents = mnemon::graph_eng::extract_entities_indexed(rec_query, known_ents);
@@ -1049,13 +1054,22 @@ int run_mnemon(int argc, char** argv) {
     mnemon::OllamaClient oc = mnemon::OllamaClient::from_env_with_model(resolve_embed_model());
     const bool embedding_available = oc.available();
     if (emb_status) {
+      // Discovery can succeed while the configured model is missing or cannot
+      // embed. Only this command pays for the extra probe.
+      bool model_works = false;
+      if (embedding_available) {
+        try {
+          model_works = !oc.embed("availability probe").empty();
+        } catch (const std::exception&) {
+        }
+      }
       auto [tot, emb] = db->embedding_stats();
       int pct = tot > 0 ? static_cast<int>(std::lround(100.0 * static_cast<double>(emb) / static_cast<double>(tot))) : 0;
       print_json(nlohmann::json{{"total_insights", tot},
                                  {"embedded", emb},
                                  {"coverage", std::to_string(pct) + "%"},
-                                 {"embedding_available", embedding_available},
-                                 {"ollama_available", embedding_available}, // Backward-compatible alias.
+                                 {"embedding_available", model_works},
+                                 {"ollama_available", embedding_available}, // Provider reachability only.
                                  {"protocol", oc.protocol_string()},
                                  {"model", oc.model}});
       return;
