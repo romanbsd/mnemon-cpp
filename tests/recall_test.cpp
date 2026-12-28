@@ -63,3 +63,13 @@ TEST_CASE("recall reports a failed supersession lookup") {
   REQUIRE_THROWS_WITH(intent_aware_recall(*db, "gateway port", {}, {}, 10, std::nullopt),
                       Catch::Matchers::StartsWith("lookup superseded insights: "));
 }
+
+TEST_CASE("an existing self supersedes edge does not demote its insight") {
+  TempStore store;
+  Database::open_readwrite(store.path.string())->insert_insight(make_insight("a", "gateway port"));
+  store.raw("INSERT INTO edges VALUES ('a','a','supersedes',1,'{}','2026-01-01T00:00:00Z')");
+  auto db = Database::open_readwrite(store.path.string());
+  const auto resp = intent_aware_recall(*db, "gateway port", {}, {}, 10, std::nullopt);
+  REQUIRE(resp.results.size() == 1);
+  CHECK_FALSE(resp.results[0].superseded);
+}
