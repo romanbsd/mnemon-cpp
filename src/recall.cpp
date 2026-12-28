@@ -128,14 +128,15 @@ using TransitionCache = std::unordered_map<std::string, std::vector<Transition>>
 
 // Layered beam: expand neighbors by structural edge weight + optional cosine to query; keep top `beam` per depth.
 // Anchors' neighborhoods overlap, so transition_cache holds each node's ranked edges for the whole recall. A neighbor missing from
-// `active` is soft-deleted and never enters insight_map.
+// `active` is soft-deleted or filtered out and never enters insight_map; a
+// `confined` search does not walk through it either.
 void beam_search_from_anchor(Database& db, const std::string& start_id, double start_score,
                              std::span<const float> query_vec, const IntentWeights& weights, const Trav& params,
                              std::unordered_map<std::string, double>& score_map,
                              std::unordered_map<std::string, std::string>& via_map,
                              std::unordered_map<std::string, Insight>& insight_map,
                              const std::unordered_map<std::string, std::vector<float>>* embed_cache,
-                             const ActiveInsights& active, TransitionCache& transition_cache) {
+                             const ActiveInsights& active, bool confined, TransitionCache& transition_cache) {
   std::unordered_set<std::string> visited;
   visited.insert(start_id);
   int total_visited = 1;
@@ -162,6 +163,9 @@ void beam_search_from_anchor(Database& db, const std::string& start_id, double s
                      .emplace(cur.id, rank_transitions(cur.id, db.get_neighbor_edges(cur.id), query_vec, weights,
                                                        embed_cache))
                      .first;
+        if (confined) {
+          std::erase_if(cached->second, [&](const Transition& t) { return !active.contains(t.id); });
+        }
       }
       for (const auto& t : cached->second) {
         if (total_visited >= params.visited) {
@@ -286,7 +290,7 @@ std::vector<Transition> rank_transitions(const std::string& node_id, const std::
 // Fused anchors (RRF + L2-normalize) seed the graph; each anchor runs beam_search. Rerank mixes kw/entity/sim/graph.
 RecallResponse intent_aware_recall(Database& db, std::string_view query, const std::vector<float>& query_vec,
                                  const std::vector<std::string>& query_entities, int limit,
-                                 std::optional<Intent> intent_override) {
+                                 std::optional<Intent> intent_override, const RecallFilter& filter) {
   Intent intent = Intent::General;
   std::string intent_source = "auto";
   if (intent_override) {
@@ -298,7 +302,14 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
   IntentWeights weights = get_weights(intent);
   Trav params = trav_for(intent);
 
-  const auto all = db.get_all_active_insights();
+  auto all = db.get_all_active_insights();
+  const bool confined = !filter.category.empty() || !filter.source.empty();
+  if (confined) {
+    std::erase_if(all, [&](const Insight& ins) {
+      return (!filter.category.empty() && ins.category != filter.category) ||
+             (!filter.source.empty() && ins.source != filter.source);
+    });
+  }
   ActiveInsights active;
   for (const auto& ins : all) {
     active[ins.id] = &ins;
@@ -307,7 +318,7 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
   bool has_embeddings = false;
   if (!query_vec.empty()) {
     for (auto& row : db.get_all_embeddings()) {
-      if (!row.embedding.empty()) {
+      if (!row.embedding.empty() && (!confined || active.contains(row.id))) {
         mnemon::normalize_vector(row.embedding);
         embed_cache[row.id] = std::move(row.embedding);
       }
@@ -374,7 +385,7 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
   TransitionCache transition_cache;
   for (const auto& [id, a] : anchor_map) {
     beam_search_from_anchor(db, id, a.score, query_vec, weights, params, score_map, via_map, insight_map, ec_ptr, active,
-                            transition_cache);
+                            confined, transition_cache);
   }
 
   int traversed_count = static_cast<int>(score_map.size());

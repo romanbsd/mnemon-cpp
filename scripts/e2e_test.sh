@@ -570,6 +570,24 @@ else
 fi
 
 # ══════════════════════════════════════════════════════════════════════
+banner "Recall filters: --cat and --source"
+# ══════════════════════════════════════════════════════════════════════
+
+FILTERDIR="$TESTDATA/recall_filter"
+frem() { $M --data-dir "$FILTERDIR" remember --no-diff "$@" > /dev/null; }
+frem "auth uses session cookies" --cat decision --source agent
+frem "auth tokens were rejected" --cat decision --source user
+frem "auth service owns login" --cat fact --source agent
+for i in $(seq 25); do frem "auth distractor number $i" --cat fact --source user --imp 5; done
+# Every smart output must return what --basic returns.
+for case in "--cat decision:2" "--source agent:2" "--cat decision --source agent:1" "--cat Decision:0" "--source nobody:0"; do
+  for mode in "--basic --brief" "" "--brief" "--verbose"; do
+    OUT=$($M --data-dir "$FILTERDIR" recall auth ${case%:*} $mode)
+    assert_jq "recall ${case%:*} ${mode:-(compact)}" "$OUT" '.results | length' "${case##*:}"
+  done
+done
+
+# ══════════════════════════════════════════════════════════════════════
 banner "Supersedes edges demote replaced insights in recall"
 
 # ══════════════════════════════════════════════════════════════════════

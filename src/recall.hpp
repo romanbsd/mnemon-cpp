@@ -45,9 +45,17 @@ struct RecallResponse {
   RecallMeta meta;
 };
 
+// Limits recall to insights with this exact category and source; empty matches any.
+struct RecallFilter {
+  std::string category{};
+  std::string source{};
+};
+
+// The filter applies before every cutoff, and traversal stays among matching
+// insights. Any active insight can still mark a result superseded.
 RecallResponse intent_aware_recall(Database& db, std::string_view query, const std::vector<float>& query_vec,
                                    const std::vector<std::string>& query_entities, int limit,
-                                   std::optional<Intent> intent_override);
+                                   std::optional<Intent> intent_override, const RecallFilter& filter = {});
 
 using EmbeddingMap = std::unordered_map<std::string, std::vector<float>>;
 
