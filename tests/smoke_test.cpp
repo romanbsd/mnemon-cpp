@@ -287,3 +287,13 @@ TEST_CASE("diff: negation is read in the embedding near-duplicate branch") {
   opts.existing_embed.push_back({"existing", b});
   CHECK(diff_insights({base}, "Production rollout is not allowed", opts).suggestion == DiffSuggestion::Conflict);
 }
+
+// Upstream fe842a1f.
+TEST_CASE("tokenize: combining marks continue a word, variation selectors do not") {
+  using mnemon::search_engine::TokenSet;
+  using mnemon::search_engine::tokenize;
+  CHECK(tokenize("बिल्ली") == TokenSet{"बिल्ली"});
+  CHECK(tokenize("বাংলা ভাষা") == TokenSet{"বাংলা", "ভাষা"});
+  CHECK(tokenize("cafe\u0301") == TokenSet{"cafe\u0301"});
+  CHECK(tokenize("ok \u2764\ufe0f \u26a0\ufe0f 1\ufe0f\u20e3") == TokenSet{"ok", "1"});
+}
