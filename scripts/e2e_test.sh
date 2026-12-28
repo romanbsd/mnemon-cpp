@@ -900,6 +900,9 @@ done
 assert_jq "openai missing model" "$(PROTO=openai probe missing embed --status)" '.embedding_available' 'false'
 assert_jq "probe sends the selected model and synthetic text" "$(tail -1 "$PROBEDIR/requests")" '.body.model + "|" + .body.input' 'selected-model|availability probe'
 
+step "embed --status — a slow provider without model discovery is available"
+assert_jq "fallback probe outlives the discovery timeout" "$(PROTO=openai probe slow embed --status)" '[.embedding_available, .ollama_available] | join(" ")' 'true true'
+
 step "recall — warns once when the query cannot be embedded, and still answers"
 for mode in "" --brief --verbose; do
   OUT=$(probe missing recall SQLite $mode 2>"$PROBEDIR/err")
