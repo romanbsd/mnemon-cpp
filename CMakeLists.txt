@@ -151,6 +151,7 @@ add_executable(mnemon
   src/keyword.cpp
   src/diff.cpp
   src/intent.cpp
+  src/judge.cpp
   src/recall.cpp
   src/triage.cpp
   src/vector_math.cpp

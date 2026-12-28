@@ -30,6 +30,7 @@ struct RecallResult {
   std::string via;
   SignalScores signals;
   bool superseded{false}; // another insight claims to replace this one
+  std::optional<double> relevance; // set only when a judge scored this result
 };
 
 struct RecallMeta {
