@@ -732,6 +732,15 @@ step "gc --keep — nonexistent insight"
 OUT=$($M --data-dir "$TESTDIR6" gc --keep "nonexistent-id-000" 2>&1 || true)
 assert_contains "rejects missing insight" "$OUT" "not found"
 
+step "gc --compact — rewrites the database and reports its size"
+OUT=$($M --data-dir "$TESTDIR6" gc --compact 2>&1 || true)
+assert_jq "compact status" "$OUT" '.status' 'compacted'
+assert_jq "compact reports sizes" "$OUT" '.bytes_after > 0 and .bytes_after <= .bytes_before' 'true'
+assert_contains "log has gc_compact" "$($M --data-dir "$TESTDIR6" log)" 'gc_compact'
+OUT=$($M --data-dir "$TESTDIR6" --readonly gc --compact 2>&1 || true)
+assert_contains "compact needs a writable database" "$OUT" 'gc --compact'
+assert_contains "compact names the readonly flag" "$OUT" 'readonly'
+
 step "gc — high threshold returns more candidates"
 OUT=$($M --data-dir "$TESTDIR6" gc --threshold 2.0)
 HIGH_COUNT=$(echo "$OUT" | jq '.candidates_found')

@@ -106,6 +106,8 @@ public:
   std::vector<std::string> auto_prune_with_result(int max_insights, const std::vector<std::string>& exclude_ids,
                                                   const std::string& trigger_insight_id);
   void boost_retention(const std::string& id);
+  // Rewrites the file with VACUUM; returns its size in bytes before and after.
+  std::pair<int64_t, int64_t> compact();
 
   std::vector<Insight> get_recent_insights_in_window(const std::string& exclude_id, double window_hours,
                                                      int limit);

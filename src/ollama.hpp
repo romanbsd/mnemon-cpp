@@ -21,6 +21,9 @@ struct OllamaClient {
   std::string model;
   int dimensions{0};
   EmbedApi api{EmbedApi::Ollama};
+  // How long Ollama keeps the model loaded after a request. Its own five-minute
+  // default lets a large model unload between agent turns.
+  std::string keep_alive{"30m"};
   std::string api_key; // Bearer token for OpenAI-compatible servers (empty = none)
 
   static OllamaClient from_env();

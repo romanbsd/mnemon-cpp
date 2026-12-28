@@ -40,6 +40,8 @@ class ScopedEnvironment {
 TEST_CASE("Ollama remains the default embedding API") {
   ScopedEnvironment api_env("MNEMON_EMBED_API");
   unsetenv("MNEMON_EMBED_API");
+  ScopedEnvironment keep_alive_env("MNEMON_EMBED_KEEP_ALIVE");
+  unsetenv("MNEMON_EMBED_KEEP_ALIVE");
 
   const auto client = mnemon::OllamaClient::from_env_with_model("test-model");
 
@@ -48,7 +50,13 @@ TEST_CASE("Ollama remains the default embedding API") {
   REQUIRE(client.embedding_path() == "/api/embed");
 
   const auto request = nlohmann::json::parse(client.embedding_request_json("some text"));
-  REQUIRE(request == nlohmann::json{{"model", "test-model"}, {"input", "some text"}});
+  REQUIRE(request == nlohmann::json{{"model", "test-model"}, {"input", "some text"}, {"keep_alive", "30m"}});
+
+  setenv("MNEMON_EMBED_KEEP_ALIVE", "2h", 1);
+  auto overridden = mnemon::OllamaClient::from_env_with_model("test-model");
+  CHECK(nlohmann::json::parse(overridden.embedding_request_json("x")).value("keep_alive", "") == "2h");
+  overridden.api = mnemon::EmbedApi::OpenAI;
+  CHECK_FALSE(nlohmann::json::parse(overridden.embedding_request_json("x")).contains("keep_alive"));
 }
 
 TEST_CASE("llama.cpp API uses OpenAI-compatible endpoints and Nomic task prefixes") {
