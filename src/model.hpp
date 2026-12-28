@@ -30,6 +30,14 @@ struct Insight {
 // is kept for lineage and demoted in recall.
 enum class EdgeType { temporal, semantic, causal, entity, supersedes };
 
+// Valid type names for error text, sorted.
+inline constexpr const char* kEdgeTypeNames = "causal, entity, semantic, supersedes, temporal";
+
+// Similarity and co-occurrence are mutual, so they are recorded both ways.
+// Supersession is not: the reverse edge would claim the correction is itself
+// superseded and demote it alongside what it corrects.
+inline bool is_directed(EdgeType t) { return t == EdgeType::supersedes; }
+
 std::string edge_type_str(EdgeType t);
 std::optional<EdgeType> parse_edge_type(std::string_view s);
 

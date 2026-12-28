@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=c64ae1ea64d1e04e0912bb8bed2f8965246b107c
-last_sha_subject=feat(memory): add a supersedes edge type and demote superseded insights
+last_sha=3adc60494d9d28a5505299ad020463c58749b3b3
+last_sha_subject=fix(memory): record a supersedes link once, not in both directions
 last_sha_date=2026-08-19T22:55:18+08:00
