@@ -152,3 +152,33 @@ TEST_CASE("a recall filter confines graph traversal") {
   REQUIRE(got.contains("root"));
   CHECK(got["root"]);
 }
+
+// Upstream f1f3bc96: candidates come out of hash maps, so the ranking itself has
+// to settle ties, for WHY queries without causal edges too.
+TEST_CASE("equal recall scores keep one order") {
+  TempStore store;
+  auto db = Database::open_readwrite(store.path.string());
+  const auto now = time_util::now_utc();
+  const auto add = [&](const std::string& id, const std::string& content, int importance, TimePoint at) {
+    auto ins = make_insight(id, content);
+    ins.importance = importance;
+    ins.created_at = ins.updated_at = at;
+    db->insert_insight(ins);
+  };
+  add("hub", "harbour ferry timetable", 3, now);
+  // These fill the time anchors, so the linked notes are reached through the hub alone.
+  for (int i = 0; i < 30; ++i) {
+    add("recent-" + std::to_string(i), "unrelated note", 3, now - std::chrono::minutes(i + 1));
+  }
+  for (const std::string id : {"h", "g", "f", "e", "d", "c", "b", "a", "important"}) {
+    add(id, "quiet pier", id == "important" ? 5 : 3, now - std::chrono::hours(24));
+    db->insert_edge({"hub", id, EdgeType::semantic, 0.5, {}, now});
+  }
+  for (const auto intent : {Intent::General, Intent::Why}) {
+    std::vector<std::string> got;
+    for (const auto& r : intent_aware_recall(*db, "harbour ferry timetable", {}, {}, 5, intent).results) {
+      got.push_back(r.insight.id);
+    }
+    CHECK(got == std::vector<std::string>{"hub", "important", "a", "b", "c"});
+  }
+}

@@ -9,6 +9,8 @@
 #include "vector_math.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <cmath>
 #include <queue>
 #include <stdexcept>
@@ -69,11 +71,6 @@ struct BeamItem {
   int depth{0};
 };
 
-struct KahnItem {
-  std::string id;
-  double score{0};
-};
-
 struct Anchor {
   Insight insight;
   double score{0};
@@ -116,7 +113,9 @@ std::vector<VecHit> vector_search_from_cache(const std::unordered_map<std::strin
     }
     hits.push_back({ids[i], sim});
   }
-  std::sort(hits.begin(), hits.end(), [](const VecHit& a, const VecHit& b) { return a.similarity > b.similarity; });
+  std::sort(hits.begin(), hits.end(), [](const VecHit& a, const VecHit& b) {
+    return a.similarity != b.similarity ? a.similarity > b.similarity : a.id < b.id;
+  });
   if (static_cast<int>(hits.size()) > limit) {
     hits.resize(static_cast<size_t>(limit));
   }
@@ -201,16 +200,14 @@ void beam_search_from_anchor(Database& db, const std::string& start_id, double s
   }
 }
 
-// Order results along causal edges among the candidate set; max-heap tie-break preserves high rerank scores.
+// Order results along causal edges among the candidate set; otherwise they keep their place in the ranking.
 std::vector<RecallResult> causal_topological_sort(Database& db, const std::vector<RecallResult>& results) {
   if (results.size() <= 1) {
     return results;
   }
-  std::unordered_set<std::string> id_set;
-  std::unordered_map<std::string, RecallResult> id_res;
-  for (const auto& r : results) {
-    id_set.insert(r.insight.id);
-    id_res[r.insight.id] = r;
+  std::unordered_map<std::string, size_t> place;
+  for (size_t i = 0; i < results.size(); ++i) {
+    place[results[i].insight.id] = i;
   }
   std::unordered_map<std::string, std::vector<std::string>> adj;
   std::unordered_map<std::string, int> indeg;
@@ -220,28 +217,27 @@ std::vector<RecallResult> causal_topological_sort(Database& db, const std::vecto
   for (const auto& r : results) {
     auto edges = db.get_edges_by_source_and_type(r.insight.id, EdgeType::causal);
     for (const auto& e : edges) {
-      if (id_set.count(e.target_id)) {
+      if (place.contains(e.target_id)) {
         adj[e.source_id].push_back(e.target_id);
         indeg[e.target_id]++;
       }
     }
   }
-  auto cmp = [](const KahnItem& a, const KahnItem& b) { return a.score < b.score; };
-  std::priority_queue<KahnItem, std::vector<KahnItem>, decltype(cmp)> pq(cmp);
-  for (const auto& r : results) {
-    if (indeg[r.insight.id] == 0) {
-      pq.push({r.insight.id, r.score});
+  std::priority_queue<size_t, std::vector<size_t>, std::greater<>> pq;
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (indeg[results[i].insight.id] == 0) {
+      pq.push(i);
     }
   }
   std::vector<RecallResult> ordered;
   while (!pq.empty()) {
-    auto item = pq.top();
+    const auto& next = results[pq.top()];
     pq.pop();
-    ordered.push_back(id_res[item.id]);
-    for (const auto& tgt : adj[item.id]) {
+    ordered.push_back(next);
+    for (const auto& tgt : adj[next.insight.id]) {
       indeg[tgt]--;
       if (indeg[tgt] == 0) {
-        pq.push({tgt, id_res[tgt].score});
+        pq.push(place[tgt]);
       }
     }
   }
@@ -383,7 +379,9 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
   const std::unordered_map<std::string, std::vector<float>>* ec_ptr =
       has_embeddings ? &embed_cache : nullptr;
   TransitionCache transition_cache;
-  for (const auto& [id, a] : anchor_map) {
+  // Of two equally good paths to an insight, the first one found names its edge type.
+  const std::map<std::string, Anchor> ordered_anchors(anchor_map.begin(), anchor_map.end());
+  for (const auto& [id, a] : ordered_anchors) {
     beam_search_from_anchor(db, id, a.score, query_vec, weights, params, score_map, via_map, insight_map, ec_ptr, active,
                             confined, transition_cache);
   }
@@ -512,7 +510,10 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
     if (a.score != b.score) {
       return a.score > b.score;
     }
-    return a.insight.importance > b.insight.importance;
+    if (a.insight.importance != b.insight.importance) {
+      return a.insight.importance > b.insight.importance;
+    }
+    return a.insight.id < b.insight.id; // candidates come out of a hash map
   });
   if (limit > 0 && static_cast<int>(results.size()) > limit) {
     results.resize(static_cast<size_t>(limit));
