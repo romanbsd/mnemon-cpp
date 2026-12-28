@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <random>
 #include <string>
 
@@ -457,4 +458,50 @@ TEST_CASE("read metadata is recorded together or not at all") {
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(9)); // the busy timeout is 5s
   CHECK(count("a") == 1);
   sqlite3_close(other);
+}
+
+static void supersede(Database& db, const char* newer, const char* older, const char* reason) {
+  db.insert_edge({newer, older, EdgeType::supersedes, 1, {{"reason", reason}}, time_util::now_utc()});
+}
+
+// Upstream 69a25f6f.
+TEST_CASE("removing the middle of a supersession chain keeps the oldest superseded") {
+  for (const bool prune : {false, true}) {
+    INFO((prune ? "auto-prune" : "forget"));
+    TempDir dir;
+    auto db = Database::open_readwrite(dir.string());
+    for (const auto& [id, importance] : std::map<std::string, int>{{"oldest", 4}, {"middle", 1}, {"newest", 4}}) {
+      auto ins = make_insight(id);
+      ins.importance = importance;
+      db->insert_insight(ins);
+    }
+    supersede(*db, "middle", "oldest", "first");
+    supersede(*db, "newest", "middle", "second");
+    if (prune) {
+      setenv("MNEMON_AUTO_PRUNE_MIN_AGE", "0", 1);
+      CHECK(db->auto_prune(2, {}) == 1);
+      unsetenv("MNEMON_AUTO_PRUNE_MIN_AGE");
+    } else {
+      db->soft_delete_insight("middle");
+    }
+    CHECK_FALSE(db->get_insight_by_id("middle"));
+    CHECK(db->get_superseded_ids() == std::unordered_set<std::string>{"oldest"});
+  }
+}
+
+TEST_CASE("rewiring a chain keeps an explicit link and adds no self edge") {
+  TempDir dir;
+  auto db = Database::open_readwrite(dir.string());
+  for (const char* id : {"oldest", "middle", "newest"}) {
+    db->insert_insight(make_insight(id));
+  }
+  supersede(*db, "middle", "oldest", "first");
+  supersede(*db, "oldest", "middle", "contradiction");
+  supersede(*db, "newest", "middle", "second");
+  supersede(*db, "newest", "oldest", "explicit");
+  db->soft_delete_insight("middle");
+  const auto edges = db->get_all_edges();
+  REQUIRE(edges.size() == 1);
+  CHECK((edges[0].source_id == "newest" && edges[0].target_id == "oldest"));
+  CHECK(edges[0].metadata.at("reason") == "explicit");
 }
