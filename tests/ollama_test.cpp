@@ -1,11 +1,14 @@
 #include "ollama.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -165,4 +168,61 @@ TEST_CASE("configured embedding dimensions are validated") {
   REQUIRE(client.parse_embedding_response(R"({"data":[{"embedding":[1,2,3,4,5]}]})") ==
           std::vector<float>{1.0F, 2.0F, 3.0F});
   REQUIRE_THROWS(client.parse_embedding_response(R"({"data":[{"embedding":[1,2]}]})"));
+}
+
+namespace {
+
+// Loopback server answering GET /v1/models with a fixed status and serving
+// real embeddings, to exercise the availability probe end to end.
+struct EmbedServer {
+  httplib::Server server;
+  std::thread thread;
+  int port{0};
+  std::atomic<int> embed_calls{0};
+
+  EmbedServer(int models_status, int embed_status) {
+    server.Get("/v1/models", [=](const httplib::Request&, httplib::Response& res) { res.status = models_status; });
+    server.Post("/v1/embeddings", [this, embed_status](const httplib::Request&, httplib::Response& res) {
+      ++embed_calls;
+      res.status = embed_status;
+      res.set_content(R"({"data":[{"embedding":[0.5,0.25]}]})", "application/json");
+    });
+    port = server.bind_to_any_port("127.0.0.1");
+    thread = std::thread([this] { server.listen_after_bind(); });
+    server.wait_until_ready();
+  }
+  ~EmbedServer() {
+    server.stop();
+    thread.join();
+  }
+  mnemon::OllamaClient client() const {
+    mnemon::OllamaClient c;
+    c.api = mnemon::EmbedApi::OpenAI;
+    c.model = "test-model";
+    c.endpoint = "http://127.0.0.1:" + std::to_string(port) + "/v1";
+    return c;
+  }
+};
+
+} // namespace
+
+TEST_CASE("OpenAI availability falls back to an embedding when the models route is missing") {
+  for (int status : {404, 405, 501}) {
+    EmbedServer s(status, 200);
+    CHECK(s.client().available());
+    CHECK(s.embed_calls == 1);
+  }
+  EmbedServer broken(404, 401);
+  CHECK_FALSE(broken.client().available());
+}
+
+TEST_CASE("OpenAI availability does not hide auth, quota or server errors behind the fallback") {
+  for (int status : {401, 429, 500}) {
+    EmbedServer s(status, 200);
+    CHECK_FALSE(s.client().available());
+    CHECK(s.embed_calls == 0);
+  }
+  EmbedServer ok(200, 500);
+  CHECK(ok.client().available());
+  CHECK(ok.embed_calls == 0);
 }
