@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=861e31a64e7494a3bd2a379d39e31a16d004752e
-last_sha_subject=fix(setup): make the Alma recall policy actually reach the model
-last_sha_date=2026-10-31T19:50:18+08:00
+last_sha=36742a38f11a383aa1e507edefb1083c4676cacd
+last_sha_subject=fix(setup): stop the Pi extension repeating the guide as a visible message
+last_sha_date=2026-11-13T22:58:47-08:00
