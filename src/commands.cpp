@@ -2,6 +2,7 @@
 #include "commands.hpp"
 
 #include "db.hpp"
+#include "entity_model.hpp"
 #include "diff.hpp"
 #include "graph_bfs.hpp"
 #include "graph_causal.hpp"
@@ -564,6 +565,9 @@ int run_mnemon(int argc, char** argv) {
       ec_ptr = &embed_cache;
     }
 
+    // Like the embedding, ask the extraction model before the transaction.
+    const auto model_entities = mnemon::EntityExtractor().entities(rem_content, ent_in, rem_entity_mode);
+
     mnemon::graph_eng::EdgeStats estats;
     double ei = 0;
     std::vector<std::string> pruned_ids;
@@ -577,7 +581,7 @@ int run_mnemon(int argc, char** argv) {
           embedded = true;
           embed_cache[insight.id] = std::move(embed_vec);
         }
-        estats = mnemon::graph_eng::on_insight_created(*db, insight, ec_ptr, rem_entity_mode);
+        estats = mnemon::graph_eng::on_insight_created(*db, insight, ec_ptr, rem_entity_mode, false, model_entities);
         if (!insight.entities.empty()) {
           db->update_entities(insight.id, insight.entities);
         }
@@ -1562,6 +1566,7 @@ int run_mnemon(int argc, char** argv) {
     std::map<std::string, bool> imported_sources;
     std::map<std::string, bool> refresh_ids;
     std::vector<ImportResult> results;
+    mnemon::EntityExtractor extractor;
 
     for (int idx = 0; idx < static_cast<int>(draft_insights.size()); ++idx) {
       const auto& di = draft_insights[idx];
@@ -1606,6 +1611,7 @@ int run_mnemon(int argc, char** argv) {
       }
 
       std::string write_err;
+      const auto model_entities = extractor.entities(insight.content, insight.entities, "merge");
       try {
         db->in_transaction([&] {
           db->insert_insight(insight);
@@ -1614,7 +1620,7 @@ int run_mnemon(int argc, char** argv) {
             embed_cache[insight.id] = embed_vec;
           }
           mnemon::graph_eng::on_insight_created(*db, insight, embedding_available ? &embed_cache : nullptr,
-                                                "merge", true);
+                                                "merge", true, model_entities);
           if (!insight.entities.empty()) {
             db->update_entities(insight.id, insight.entities);
           }

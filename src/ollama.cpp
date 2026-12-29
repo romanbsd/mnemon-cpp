@@ -1,10 +1,14 @@
 #include "ollama.hpp"
 
+#include "model_http.hpp"
+
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -363,6 +367,68 @@ bool OllamaClient::available() const {
 
 std::vector<float> OllamaClient::embed(const std::string& text, EmbedTask task) const {
   return request_embedding(*this, text, task, configure_client_embed);
+}
+
+HttpReply post_model_json(const std::string& url, const std::string& api_key, const std::string& body,
+                          std::chrono::milliseconds timeout, const std::string& what) {
+  const auto start = std::chrono::steady_clock::now();
+  const auto parts = split_endpoint(url);
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+  if (parts.host_with_scheme.rfind("https://", 0) == 0) {
+    throw std::runtime_error("this build has no HTTPS support; rebuild mnemon with OpenSSL (CPPHTTPLIB_OPENSSL_SUPPORT)");
+  }
+#endif
+  httplib::Client cli(parts.host_with_scheme);
+  apply_proxy_env(cli, parts.host_with_scheme);
+  cli.set_connection_timeout(std::min<std::chrono::milliseconds>(timeout, std::chrono::seconds(5)));
+  cli.set_read_timeout(timeout);
+  cli.set_write_timeout(timeout);
+  cli.set_max_timeout(timeout);
+  cli.set_payload_max_length(1 << 20);
+  httplib::Headers headers;
+  if (!api_key.empty()) {
+    headers.emplace("Authorization", "Bearer " + api_key);
+  }
+  const auto res = cli.Post(parts.path_prefix.empty() ? "/" : parts.path_prefix, headers, body, "application/json");
+  if (!res) {
+    const bool timed_out = std::chrono::steady_clock::now() - start >= timeout;
+    throw std::runtime_error(timed_out ? "context deadline exceeded" : what + " request failed");
+  }
+  return {res->status, res->body};
+}
+
+std::chrono::milliseconds model_timeout_from_env(const char* name) {
+  constexpr std::chrono::milliseconds kDefault = std::chrono::seconds(15);
+  const char* raw = std::getenv(name);
+  if (!raw || !*raw) {
+    return kDefault;
+  }
+  double total = 0;
+  for (std::string_view rest = raw; !rest.empty();) {
+    const size_t digits = std::min(rest.find_first_not_of("0123456789."), rest.size());
+    const size_t end = std::min(rest.find_first_of("0123456789.", digits), rest.size());
+    const auto unit = rest.substr(digits, end - digits);
+    double scale = 0;
+    for (const auto& [suffix, ms] : {std::pair<std::string_view, double>{"ns", 1e-6}, {"us", 1e-3}, {"µs", 1e-3},
+                                     {"ms", 1}, {"s", 1e3}, {"m", 6e4}, {"h", 3.6e6}}) {
+      if (unit == suffix) {
+        scale = ms;
+      }
+    }
+    char* parsed = nullptr;
+    const std::string number(rest.substr(0, digits));
+    total += std::strtod(number.c_str(), &parsed) * scale;
+    if (number.empty() || *parsed != '\0' || scale == 0) {
+      total = 0;
+      break;
+    }
+    rest.remove_prefix(end);
+  }
+  if (!(total > 0) || total > 1e12) {
+    std::cerr << "warning: invalid " << name << ", using 15s\n";
+    return kDefault;
+  }
+  return std::max(std::chrono::milliseconds(1), std::chrono::milliseconds(static_cast<int64_t>(total)));
 }
 
 } // namespace mnemon

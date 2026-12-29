@@ -156,6 +156,7 @@ add_executable(mnemon
   src/vector_math.cpp
   src/ollama.cpp
   src/uuid.cpp
+  src/entity_model.cpp
   src/graph_extract.cpp
   src/graph_temporal.cpp
   src/graph_entity.cpp
@@ -204,6 +205,8 @@ if(BUILD_TESTING)
     tests/recall_test.cpp
     tests/intent_test.cpp
     tests/triage_test.cpp
+    tests/entity_model_test.cpp
+    src/entity_model.cpp
     src/recall.cpp
     src/triage.cpp
     src/intent.cpp

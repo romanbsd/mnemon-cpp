@@ -46,6 +46,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if mode == "slow":
             time.sleep(2.5)  # longer than the discovery timeout
             mode = "ok"
+        if mode == "extract":
+            names = ["Jane Rivera", "Acme Foundation", "Invented Inc"]
+            answer = {"answers": {"entities": {"type": "list", "value": names}}}
+            self.reply(200, {"success": True, "result": answer})
+            return
         self.reply(*REPLIES[mode])
 
     def log_message(self, *args):

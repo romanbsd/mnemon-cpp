@@ -3,7 +3,9 @@
 #include "graph_semantic.hpp"
 #include "model.hpp"
 
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace mnemon {
 
@@ -20,7 +22,8 @@ struct EdgeStats {
 
 EdgeStats on_insight_created(Database& db, Insight& insight, EmbedCache* embed_cache,
                              const std::string& entity_mode = "merge",
-                             bool temporal_disabled = false);
+                             bool temporal_disabled = false,
+                             const std::optional<std::vector<std::string>>& model_entities = std::nullopt);
 
 } // namespace graph_eng
 } // namespace mnemon
