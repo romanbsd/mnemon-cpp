@@ -119,6 +119,13 @@ static void configure_client(httplib::Client& cli) {
   cli.set_write_timeout(2, 0);
 }
 
+// The availability fallback runs a real embedding, which can outlast discovery.
+static void configure_client_probe(httplib::Client& cli) {
+  cli.set_connection_timeout(10, 0);
+  cli.set_read_timeout(10, 0);
+  cli.set_write_timeout(10, 0);
+}
+
 static void configure_client_embed(httplib::Client& cli) {
   cli.set_connection_timeout(5, 0);
   cli.set_read_timeout(30, 0);
@@ -346,7 +353,7 @@ bool OllamaClient::available() const {
   // errors still mean unavailable.
   if (api == EmbedApi::OpenAI && (res->status == 404 || res->status == 405 || res->status == 501)) {
     try {
-      return !request_embedding(*this, "availability probe", EmbedTask::Document, configure_client).empty();
+      return !request_embedding(*this, "availability probe", EmbedTask::Document, configure_client_probe).empty();
     } catch (const std::exception&) {
       return false;
     }

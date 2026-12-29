@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import sys
+import time
 
 port_file, request_log = sys.argv[1:3]
 
@@ -32,6 +33,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.split("/")[1] == "slow":
+            self.reply(404, {})  # no model discovery, like Voyage AI
+            return
         self.reply(200, {"models": [], "data": []})
 
     def do_POST(self):
@@ -39,6 +43,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         mode = self.path.split("/")[1]
         with open(request_log, "a") as log:
             log.write(json.dumps({"path": self.path, "body": body}) + "\n")
+        if mode == "slow":
+            time.sleep(2.5)  # longer than the discovery timeout
+            mode = "ok"
         self.reply(*REPLIES[mode])
 
     def log_message(self, *args):

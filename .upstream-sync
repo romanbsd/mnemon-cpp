@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=36742a38f11a383aa1e507edefb1083c4676cacd
-last_sha_subject=fix(setup): stop the Pi extension repeating the guide as a visible message
-last_sha_date=2026-11-13T22:58:47-08:00
+last_sha=28254a28122861bbdbb7758f0a569cda94ba8fed
+last_sha_subject=fix(embed): give fallback probes a separate timeout
+last_sha_date=2026-12-03T21:13:46+08:00
