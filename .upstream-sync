@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=1a321b8c2c8fe801989e8cf90eae563e91059283
-last_sha_subject=fix: support OpenCode v2 plugin lifecycle
-last_sha_date=2026-10-03T18:45:01+08:00
+last_sha=16bfe05f041c7dac3534e6cc7addd3d5c40d1757
+last_sha_subject=refactor(memory): index bounded reads and graph neighborhoods
+last_sha_date=2026-10-03T18:55:21+08:00

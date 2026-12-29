@@ -335,3 +335,34 @@ TEST_CASE("neighbor edges come from both directions, heaviest first") {
   }
   CHECK(got == "c>a a>d a>b a>a ");
 }
+
+// Upstream 16bfe05f.
+TEST_CASE("active insight indexes replace the single-column ones") {
+  TempDir dir;
+  const std::string dbpath = dir.string() + "/mnemon.db";
+  Database::open_readwrite(dir.string()).reset();
+  sqlite3* raw = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &raw) == SQLITE_OK);
+  exec_or_fail(raw, "CREATE INDEX IF NOT EXISTS idx_insights_importance ON insights(importance);"
+                    "CREATE INDEX IF NOT EXISTS idx_insights_created ON insights(created_at);"
+                    "CREATE INDEX IF NOT EXISTS idx_insights_source ON insights(source)"); // an older store
+  Database::open_readwrite(dir.string()).reset();
+  CHECK(count_rows(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                        "('idx_insights_importance','idx_insights_created','idx_insights_source')") == 0);
+  for (const char* query : {"SELECT content FROM insights WHERE deleted_at IS NULL ORDER BY created_at DESC",
+                            "SELECT content FROM insights WHERE deleted_at IS NULL "
+                            "ORDER BY importance DESC, created_at DESC LIMIT 10",
+                            "SELECT content FROM insights WHERE source = 's' AND deleted_at IS NULL "
+                            "ORDER BY created_at DESC, rowid DESC LIMIT 1"}) {
+    INFO(query);
+    sqlite3_stmt* st = nullptr;
+    REQUIRE(sqlite3_prepare_v2(raw, (std::string("EXPLAIN QUERY PLAN ") + query).c_str(), -1, &st, nullptr) == SQLITE_OK);
+    std::string plan;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      plan += reinterpret_cast<const char*>(sqlite3_column_text(st, 3));
+    }
+    sqlite3_finalize(st);
+    CHECK(plan.find("TEMP B-TREE") == std::string::npos); // no full sort
+  }
+  sqlite3_close(raw);
+}
