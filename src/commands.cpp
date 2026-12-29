@@ -940,9 +940,16 @@ int run_mnemon(int argc, char** argv) {
     auto now = mnemon::time_util::now_utc();
     mnemon::Edge e1{l_src, l_tgt, *et, l_weight, metadata, now};
     mnemon::Edge e2{l_tgt, l_src, *et, l_weight, metadata, now};
-    db->insert_edge(e1);
+    const auto insert = [&](const mnemon::Edge& e) {
+      try {
+        db->insert_edge(e);
+      } catch (const std::exception& ex) {
+        throw std::runtime_error("create edge " + e.source_id + "→" + e.target_id + ": " + ex.what());
+      }
+    };
+    insert(e1);
     if (!mnemon::is_directed(*et)) {
-      db->insert_edge(e2);
+      insert(e2);
     }
     std::ostringstream os;
     os.setf(std::ios::fixed);
@@ -1659,7 +1666,13 @@ int run_mnemon(int argc, char** argv) {
           edge.weight = w;
           if (!de.reason.empty()) edge.metadata["reason"] = de.reason;
           edge.created_at = mnemon::time_util::now_utc();
-          db->insert_edge(edge);
+          try {
+            db->insert_edge(edge);
+          } catch (const std::exception& ex) {
+            std::cerr << "warning: insert explicit edge " << de.source_index << "→" << de.target_index << ": "
+                      << ex.what() << "\n";
+            continue;
+          }
           ++edges_inserted;
           refresh_ids[src_id] = true;
           refresh_ids[tgt_id] = true;

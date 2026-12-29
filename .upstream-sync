@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=142eeb93fda2670e1df9bfe08198e6c7394da660
-last_sha_subject=fix(memory): report supersession lookup failures
-last_sha_date=2026-09-15T01:48:19+08:00
+last_sha=7c1a5ff55b0e02c0eb79f7e129e95826a2828548
+last_sha_subject=fix(memory): reject self supersession after deduplication
+last_sha_date=2026-09-15T01:49:44+08:00

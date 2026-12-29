@@ -1234,6 +1234,9 @@ std::vector<Insight> Database::get_insights_without_embedding(int limit) {
 }
 
 void Database::insert_edge(const Edge& e) {
+  if (e.edge_type == EdgeType::supersedes && e.source_id == e.target_id) {
+    throw std::runtime_error("supersedes requires distinct insights");
+  }
   nlohmann::json mj(e.metadata);
   Statement st(db_,
                "INSERT OR REPLACE INTO edges (source_id, target_id, edge_type, weight, metadata, created_at) "
@@ -1316,7 +1319,7 @@ std::unordered_set<std::string> Database::load_known_entities() {
 }
 
 std::unordered_set<std::string> Database::get_superseded_ids() {
-  Statement st(db_, "SELECT DISTINCT target_id FROM edges WHERE edge_type = 'supersedes'");
+  Statement st(db_, "SELECT DISTINCT target_id FROM edges WHERE edge_type = 'supersedes' AND source_id != target_id");
   std::unordered_set<std::string> ids;
   while (st.step()) {
     ids.insert(st.column_text(0));

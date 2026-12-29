@@ -518,6 +518,15 @@ assert_jq "import accepts a supersedes edge" "$OUT" '.edges_inserted' '1'
 sed 's/supersedes/bogus/' "$SUPDIR/draft.json" > "$SUPDIR/draft_bad.json"
 OUT=$($M --data-dir "$SUPDIR" import "$SUPDIR/draft_bad.json" 2>&1 || true)
 assert_contains "import error lists every valid type" "$OUT" 'invalid edge_type "bogus" (valid: causal, entity, semantic, supersedes, temporal)'
+OUT=$($M --data-dir "$SUPDIR" link "$SUP_NEW" "$SUP_NEW" --type supersedes 2>&1 || true)
+assert_contains "self supersession is rejected" "$OUT" "create edge ${SUP_NEW}→${SUP_NEW}: supersedes requires distinct insights"
+cat > "$SUPDIR/draft_self.json" << 'DRAFTEOF'
+{"schema_version": "1", "insights": [{"content": "tango sierra fact"}, {"content": "tango sierra fact"}],
+ "edges": [{"source_index": 0, "target_index": 1, "edge_type": "supersedes"}]}
+DRAFTEOF
+OUT=$($M --data-dir "$SUPDIR" import "$SUPDIR/draft_self.json" 2>"$SUPDIR/self.err")
+assert_jq "import skips an edge whose ends deduplicate" "$OUT" '.edges_inserted' '0'
+assert_contains "import warns about the skipped edge" "$(cat "$SUPDIR/self.err")" 'warning: insert explicit edge 0→1: supersedes requires distinct insights'
 
 # ══════════════════════════════════════════════════════════════════════
 banner "Milestone 5: Semantic Edges (Claude-in-the-loop)"
