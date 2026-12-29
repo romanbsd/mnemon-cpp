@@ -252,3 +252,27 @@ CREATE TABLE edges (
   CHECK(count_rows(verify, "SELECT COUNT(*) FROM edges WHERE source_id LIKE '__probe_%'") == 0);
   sqlite3_close(verify);
 }
+
+// Upstream df61cf48: only a CHECK failure means "old schema". Anything else
+// must surface, not trigger a rebuild that would drop the user's trigger.
+TEST_CASE("supersedes probe failures other than CHECK do not rebuild the edges table") {
+  TempDir dir;
+  const std::string dbpath = dir.string() + "/mnemon.db";
+  Database::open_readwrite(dir.string()).reset();
+  sqlite3* raw = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &raw) == SQLITE_OK);
+  exec_or_fail(raw, "CREATE TRIGGER guard BEFORE INSERT ON edges BEGIN SELECT RAISE(ABORT, 'guarded'); END");
+  sqlite3_close(raw);
+
+  std::string message;
+  try {
+    Database::open_readwrite(dir.string());
+  } catch (const std::exception& e) {
+    message = e.what();
+  }
+  CHECK(message == "add supersedes edge type: probe supersedes edge type: guarded");
+
+  REQUIRE(sqlite3_open(dbpath.c_str(), &raw) == SQLITE_OK);
+  CHECK(count_rows(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='guard'") == 1);
+  sqlite3_close(raw);
+}

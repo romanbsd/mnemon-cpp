@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=0c4ec533fb78858ef6caa1d41c13ca4b8ee57737
-last_sha_subject=fix: bound negation markers to words and contractions
-last_sha_date=2026-09-15T01:49:57+08:00
+last_sha=df61cf4824080a57a04c3208fdfe849af535d8a0
+last_sha_subject=fix(store): distinguish supersedes probe failures
+last_sha_date=2026-09-15T01:52:45+08:00

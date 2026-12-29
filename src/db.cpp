@@ -324,8 +324,20 @@ bool Database::edges_admit_type(const char* edge_type) {
                                       "'__probe_'||hex(randomblob(8)),'") +
                           edge_type + "',0,'{}',datetime('now'))";
   const int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr);
-  exec_sql("ROLLBACK");
-  return rc == SQLITE_OK;
+  const int extended = sqlite3_extended_errcode(db_);
+  const std::string message = sqlite3_errmsg(db_);
+  if (!sqlite3_get_autocommit(db_)) { // a failed statement may already have rolled back
+    exec_sql("ROLLBACK");
+  }
+  if (rc == SQLITE_OK) {
+    return true;
+  }
+  // Only a CHECK failure means an old constraint. A trigger, lock or I/O error
+  // must not be taken as permission to rebuild the table.
+  if (extended != SQLITE_CONSTRAINT_CHECK) {
+    throw std::runtime_error(std::string("add supersedes edge type: probe ") + edge_type + " edge type: " + message);
+  }
+  return false;
 }
 
 // SQLite cannot alter a CHECK in place, so copy every row into a fresh table.
@@ -363,8 +375,9 @@ void Database::rebuild_edges_table() {
 void Database::migrate_edge_types() {
   exec_sql("PRAGMA foreign_keys=OFF");
   try {
+    const bool supersedes = edges_admit_type("supersedes");
     const bool narrative = edges_admit_type("narrative");
-    if (narrative || !edges_admit_type("supersedes")) {
+    if (narrative || !supersedes) {
       in_transaction([&] {
         if (narrative) {
           exec_sql("DELETE FROM edges WHERE edge_type = 'narrative'");
