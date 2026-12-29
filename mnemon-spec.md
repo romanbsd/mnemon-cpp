@@ -18,7 +18,7 @@ Mnemon is a single-binary memory daemon for LLM agents. Reference implementation
 **Out of scope** (§15):
 - New edge types, new categories, schema additions.
 - Stable internal API or library bindings — the contract surface is the CLI and the on-disk files.
-- Re-deriving the embedded assets (hook scripts, skills, guides). The implementer **copies these bytes verbatim** into `setup_assets/` (same tree as the reference monorepo’s `internal/setup/assets/`). They are a fixed corpus, not specified inline here.
+- Re-deriving the embedded assets (hook scripts, skills, guides). The implementer **copies these bytes verbatim** into `setup_assets/` (same tree as the reference monorepo’s `internal/memory/setup/assets/`). They are a fixed corpus, not specified inline here.
 
 **Conformance test** (§13): `scripts/e2e_test.sh` in this project is the authoritative behavioral test. It must pass against the new binary (use `MNEMON_TEST_BINARY` to point at a prebuilt binary if needed).
 
@@ -30,7 +30,9 @@ Mnemon is a single-binary memory daemon for LLM agents. Reference implementation
 
 Mnemon does **not** embed an LLM. The host LLM (Claude Code, OpenClaw, etc.) is the supervisor: it decides what to remember, what to link, when to forget. The binary handles deterministic computation: storage, graph indexing, retrieval, lifecycle decay.
 
-This means the binary has **no API keys**, no network calls except an optional HTTP request to a local Ollama instance for embeddings (§8). It is a CLI that emits JSON; nothing else.
+By default the binary needs **no API keys** and makes no network calls beyond an optional request to a local Ollama instance for embeddings (§8). Three model features exist and each is off or harmless until configured: embeddings (§8), entity extraction (§8.5) and the judge (§8.6). All of them fail open, and none is ever called while a SQL transaction is open.
+
+It is a CLI that emits JSON. The one long-running command is `mnemon web` (§16), a read-only server on the loopback interface.
 
 ### 2.2 Five-Layer Architecture
 
@@ -39,49 +41,52 @@ Integration   hooks, skills, guides (assets embedded into the binary, copied to 
 CLI           command parsing, flag validation, JSON output
 Engine        recall (intent + RRF + beam search + rerank), edge generators, diff/dedup
 Storage       SQLite WAL, transactions, schema migration, oplog
-External      Ollama HTTP (optional, localhost only by default)
+External      model HTTP clients: embeddings, entity extraction, judge (all optional)
 ```
 
-The implementer's module/crate boundaries should respect these layers. Engine code must not reach into CLI parsing; storage code must not reach into engine algorithms; the Ollama client must never hold a SQL transaction (§7.3, §7.6).
+The implementer's module/crate boundaries should respect these layers. Engine code must not reach into CLI parsing; storage code must not reach into engine algorithms; model clients must never be called while a SQL transaction is held (§7.3, §7.6, §8).
 
 ### 2.3 Canonical Flows
 
 **`remember <content>`:**
 
-1. Validate content/category/importance/tags/entities (§6.1 limits).
+1. Validate content/category/importance/tags/entities (§6.2 limits).
 2. Generate UUID v4. Capture `now = UTC RFC3339`.
-3. **If embedding enabled** (Ollama probe succeeds within 2 s): embed `<content>` via Ollama HTTP. *This call must not hold a SQL transaction.*
-4. **If `--no-diff` not set**: load all active insights, run dedup/diff (§7.3). Result is one of `ADD`, `DUPLICATE`, `CONFLICT`, `UPDATE`.
-   - `DUPLICATE` → log `diff-skip`, emit `action: "skipped"` JSON, exit 0 without inserting.
-   - `CONFLICT` or `UPDATE` → mark for soft-delete-then-replace.
-   - `ADD` → proceed.
-5. **Begin transaction.**
-   - If replacing: soft-delete the matched insight, log `diff-replace`.
+3. **If an embedding provider is available** (§8.2): embed `<content>`. *This call must not hold a SQL transaction.*
+4. **If `--no-diff` not set**: load all active insights and
+   - compute the advisory `diff_suggestion` (§7.3): `ADD`, `DUPLICATE`, `CONFLICT` or `UPDATE`;
+   - look for an active insight whose content is **byte-identical**. Only that skips the write: log `diff-skip`, emit `action: "skipped"` JSON, exit 0 without inserting.
+
+   Every other suggestion still inserts a new row. Similarity cannot show that two facts share a subject and value, so the binary never replaces or drops a memory because of it. The caller merges, links (`supersedes`) or forgets deliberately.
+5. **If an extraction model is configured and applies** (§8.5): ask it for entities, still outside the transaction.
+6. **Begin transaction.**
    - Insert the new insight row.
    - If embedding present: write `embedding` blob.
-   - Run edge engine (§7.4): create temporal, entity, causal, semantic edges.
-   - Update `entities` field with merged extracted entities.
+   - Run edge engine (§7.4): resolve entities, then create temporal, entity, causal, semantic edges.
+   - Update the `entities` field with the resolved entities.
    - Recompute and persist `effective_importance` (§7.7).
-   - Run `AutoPrune` (cap = 1000, batch = 10), excluding the just-inserted ID.
+   - Run `AutoPrune` (§7.7.5), excluding the just-inserted ID.
    - Log `remember`.
    - **Commit.**
-6. **Outside the transaction**, compute `semantic_candidates` and `causal_candidates` for the JSON response (read-only).
-7. Emit JSON (§6.1).
+7. **Outside the transaction**, compute `semantic_candidates` and `causal_candidates` for the JSON response (read-only), and with `--judge` classify the semantic ones (§8.6).
+8. Emit JSON (§6.2).
 
 **`recall <query>`:**
 
-1. If `--basic`: SQL `LIKE '%<query>%'` filter, ordered by `importance DESC, created_at DESC`. Increment `access_count` for each result. Log `recall:basic`. Emit array.
+1. If `--basic`: SQL `LIKE '%<query>%'` filter plus `--cat`/`--source`, ordered by `importance DESC, created_at DESC`. Record the read (§10.4) as `recall:basic`. Emit array.
 2. Otherwise: intent-aware recall (§7.6).
    - Resolve intent (override or auto-detect).
-   - Try to embed query (Ollama, optional).
-   - Extract entities from query (§7.2 patterns + dictionary).
+   - Try to embed query (optional). If a provider is available but the embedding fails, warn on stderr and continue without vectors.
+   - Extract entities from query (§7.2, including entities already known to the store).
+   - Restrict to `--cat`/`--source` before ranking, when given.
    - Run RRF anchor selection (3 signals: keyword, vector if embeddings, time).
    - Beam-search from each anchor with intent-weighted edge transitions.
-   - Multi-factor rerank (keyword, entity, similarity, graph).
-   - For `WHY` intent: causal topological sort (Kahn's with score-tiebreak).
+   - Multi-factor rerank (keyword, entity, similarity, graph); superseded insights are demoted.
+   - For `WHY` intent: causal topological sort (Kahn's, ties by rank).
    - Hint `"sparse_results"` if results are < `limit/2`.
-   - Increment `access_count` for each returned insight. Log `recall`.
-   - Emit `RecallResponse` (§6.2).
+   - With `--judge`: drop results the judge scores below `--judge-min` (§8.6).
+   - Record the read (§10.4) as `recall`, counting only returned insights.
+   - Emit the response (§6.2).
 
 ---
 
@@ -94,7 +99,8 @@ $MNEMON_DATA_DIR/                       (default: $HOME/.mnemon, /tmp/.mnemon if
 ├── active                              plain text: name of the active store + trailing "\n"
 ├── prompt/                             shared across stores
 │   ├── guide.md                        behavioral guide (copied from upstream assets)
-│   └── skill.md                        skill definition (copied from upstream assets)
+│   ├── skill.md                        skill definition (copied from upstream assets)
+│   └── pi/                             Pi's own guide.md and skill.md
 └── data/
     ├── default/                        always present (auto-created on first use)
     │   ├── mnemon.db                   SQLite database
@@ -152,6 +158,7 @@ CREATE TABLE IF NOT EXISTS insights (
     entities    TEXT DEFAULT '[]',
     source      TEXT DEFAULT 'user',
     access_count INTEGER DEFAULT 0,
+    stored_at   TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     deleted_at  TEXT
@@ -170,12 +177,16 @@ CREATE TABLE IF NOT EXISTS edges (
 );
 
 CREATE INDEX IF NOT EXISTS idx_insights_category    ON insights(category);
-CREATE INDEX IF NOT EXISTS idx_insights_importance  ON insights(importance);
-CREATE INDEX IF NOT EXISTS idx_insights_created     ON insights(created_at);
 CREATE INDEX IF NOT EXISTS idx_insights_deleted     ON insights(deleted_at);
-CREATE INDEX IF NOT EXISTS idx_insights_source      ON insights(source);
-CREATE INDEX IF NOT EXISTS idx_edges_source         ON edges(source_id);
-CREATE INDEX IF NOT EXISTS idx_edges_target         ON edges(target_id);
+CREATE INDEX IF NOT EXISTS idx_insights_active_created
+    ON insights(deleted_at, created_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_insights_active_source_created
+    ON insights(source, created_at) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_insights_active_ranked
+    ON insights(deleted_at, importance DESC, created_at DESC) WHERE deleted_at IS NULL;
+DROP INDEX IF EXISTS idx_insights_importance;   -- replaced by the three above
+DROP INDEX IF EXISTS idx_insights_created;
+DROP INDEX IF EXISTS idx_insights_source;
 CREATE INDEX IF NOT EXISTS idx_edges_type           ON edges(edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_source_type    ON edges(source_id, edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_target_type    ON edges(target_id, edge_type);
@@ -199,23 +210,38 @@ ALTER TABLE insights ADD COLUMN last_accessed_at      TEXT;
 ALTER TABLE insights ADD COLUMN embedding             BLOB;
 ALTER TABLE insights ADD COLUMN effective_importance  REAL DEFAULT 0.5;
 
+ALTER TABLE insights ADD COLUMN stored_at TEXT;
+UPDATE insights SET stored_at = created_at WHERE stored_at IS NULL OR stored_at = '';
+
+CREATE TRIGGER IF NOT EXISTS set_insight_stored_at
+AFTER INSERT ON insights
+WHEN NEW.stored_at IS NULL OR NEW.stored_at = ''
+BEGIN
+    UPDATE insights SET stored_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+CREATE INDEX IF NOT EXISTS idx_insights_stored ON insights(stored_at);
 CREATE INDEX IF NOT EXISTS idx_insights_effective_imp ON insights(effective_importance);
 CREATE INDEX IF NOT EXISTS idx_prune_candidates ON insights(deleted_at, importance, access_count, effective_importance);
+CREATE INDEX IF NOT EXISTS idx_prune_age_candidates ON insights(deleted_at, importance, access_count, stored_at, effective_importance);
+
+-- after the edge-type migration (§4.3), because a table rebuild drops indexes
+CREATE INDEX IF NOT EXISTS idx_edges_source_cover ON edges(source_id, target_id, edge_type, weight);
+CREATE INDEX IF NOT EXISTS idx_edges_target_cover ON edges(target_id, source_id, edge_type, weight);
+CREATE INDEX IF NOT EXISTS idx_edges_supersedes   ON edges(target_id, source_id) WHERE edge_type = 'supersedes';
+DROP INDEX IF EXISTS idx_edges_source;   -- replaced by the covering indexes
+DROP INDEX IF EXISTS idx_edges_target;
 ```
 
-### 4.3 Narrative-Edges Cleanup
+`stored_at` is when a row entered this store. It differs from `created_at` for backdated imports and drives the auto-prune grace period (§7.7.5). The trigger covers other writers that omit the column.
 
-Older databases allowed `edge_type = 'narrative'`. Detect and rebuild:
+### 4.3 Edge-Type Migration
 
-1. Probe with `INSERT INTO edges VALUES ('__test','__test','narrative',0,'{}',datetime('now'))`. If it errors, the schema is current — skip.
-2. If it succeeds, run inside a transaction:
-   - `DELETE FROM edges WHERE source_id = '__test'`
-   - `DELETE FROM edges WHERE edge_type = 'narrative'`
-   - `ALTER TABLE edges RENAME TO edges_old`
-   - Re-create `edges` exactly as in §4.1 (with the four-type CHECK).
-   - `INSERT INTO edges SELECT * FROM edges_old`
-   - `DROP TABLE edges_old`
-   - Re-create the three indexes `idx_edges_source`, `idx_edges_target`, `idx_edges_type`.
+Older databases allowed `edge_type = 'narrative'` or lacked `'supersedes'`. SQLite cannot alter a CHECK in place, so one rebuild fixes both:
+
+1. `PRAGMA foreign_keys=OFF` (outside any transaction; it is a no-op inside one). Restore it to `ON` afterwards, on failure too.
+2. For each of `supersedes` and `narrative`, probe whether the CHECK admits it: insert a row with random endpoint IDs inside a transaction that is always rolled back. Only an `SQLITE_CONSTRAINT_CHECK` failure means "not admitted". Any other failure (trigger, lock, I/O) aborts the open.
+3. If `narrative` is admitted or `supersedes` is not, in one transaction: delete `narrative` edges, rename `edges` to `edges_old`, create `edges` as in §4.1, copy every row (orphaned edges included), drop `edges_old`, and recreate the three `edges` indexes from §4.1.
 
 ### 4.4 Narrative-Category Cleanup
 
@@ -234,16 +260,15 @@ WHERE category = 'narrative' AND deleted_at IS NULL;
 ```
 journal_mode = WAL
 foreign_keys = ON
+busy_timeout = 5000 ms
 ```
 Single open connection (the equivalent of `MaxOpenConns=1` in Go). SQLite is a single-writer engine; running multiple writers from one process produces lock contention without parallelism gain.
 
-**Read-only open** (`--readonly`):
-```
-mode         = ro
-journal_mode = OFF
-foreign_keys = ON
-```
-`journal_mode=OFF` is required so that opening a DB on a read-only filesystem mount does not attempt to write WAL/SHM sidecars. Reject the open if the file does not exist (do not auto-create in read-only mode).
+**Read-only open** (`--readonly`): URI `file://<path>?mode=ro&immutable=1`, plus `foreign_keys = ON`.
+
+`immutable=1` means SQLite reads only the main database file and creates no WAL/SHM sidecars, so a read-only mount works. Data that exists only in an uncheckpointed WAL may not be visible. Reject the open if the file does not exist (do not auto-create in read-only mode).
+
+**Live read-only open** (`mnemon web` only): see §16.2.
 
 ---
 
@@ -266,6 +291,7 @@ foreign_keys = ON
 | DeletedAt | RFC 3339 UTC, nullable | `deleted_at` (omitted if null) | `TEXT NULL` |
 | LastAccessedAt | RFC 3339 UTC, nullable; falls back to `CreatedAt` when null | not in standard JSON | `TEXT NULL` |
 | Embedding | float32 vector, nullable | not in standard JSON | `BLOB` (see §5.4) |
+| StoredAt | RFC 3339 UTC, set on insert | not in standard JSON | `TEXT` |
 | EffectiveImportance | float, default 0.5 | not in standard `Insight` JSON; surfaced in `gc` and `remember` | `REAL` |
 
 **`tags` and `entities`** are stored as JSON arrays of strings. On insert, an empty list is stored as the literal `"[]"` (never NULL). On read, a NULL or unparseable value yields an empty list.
@@ -298,7 +324,9 @@ Validation: any other value passed to `--cat` produces error `invalid category "
 
 **Composite PK**: `(source_id, target_id, edge_type)`. `INSERT OR REPLACE` semantics for upsert.
 
-**`metadata`** is a flat string→string map. Common keys: `sub_type` (e.g. `"backbone"`, `"proximity"`, `"causes"`, `"enables"`, `"prevents"`), `direction` (`"precedes"`/`"succeeds"`), `created_by` (`"auto"`, `"claude"`), `cosine`, `overlap`, `entity`, `hours_diff`, `reason`. Empty `metadata` serializes as `"{}"`.
+**`supersedes`** is directed: the source replaces the target. It is an authority claim, not a similarity signal, so it is never mirrored (§6.2 `link`), and an insight cannot supersede itself: inserting such an edge is an error. The other four types are mutual and stored in both directions, except `causal` edges created automatically (§7.4.3).
+
+**`metadata`** is a flat string→string map. Common keys: `sub_type` (e.g. `"backbone"`, `"proximity"`, `"causes"`, `"enables"`, `"prevents"`), `direction` (`"precedes"`/`"succeeds"`), `created_by` (`"auto"`, `"claude"`), `cosine`, `overlap`, `entity`, `hours_diff`, `reason`, `via` (§5.6). Empty `metadata` serializes as `"{}"`.
 
 ### 5.4 Embedding Blob Format
 
@@ -323,7 +351,9 @@ Standard RFC 4122 v4 (random), formatted as 36 chars: `xxxxxxxx-xxxx-4xxx-yxxx-x
 `deleted_at` is the soft-delete tombstone. Conventions:
 
 - All read paths filter `WHERE deleted_at IS NULL` unless explicitly fetching deleted rows.
-- Soft-deleting an insight also `DELETE FROM edges WHERE source_id = ? OR target_id = ?` — soft delete on a node means hard delete on its edges. The intent is that edges to dead nodes are never traversed.
+- Soft-deleting an insight and removing its edges happen in one transaction.
+- Before its edges are removed, whatever superseded the insight takes over what the insight had superseded, so dropping the middle of a chain of corrections does not bring the oldest version back. For each pair `newer → node → older` insert `newer → older` with type `supersedes`, the smaller of the two weights and metadata `{created_by:"auto", via:"<node>"}`. Skip pairs where `newer = older`, and keep an existing direct edge unchanged (`ON CONFLICT DO NOTHING`).
+- Then `DELETE FROM edges WHERE source_id = ? OR target_id = ?` — soft delete on a node means hard delete on its edges. The intent is that edges to dead nodes are never traversed.
 - The FK `ON DELETE CASCADE` on `edges` is a defense-in-depth: it triggers only when an `insights` row is hard-deleted (which the application code never does).
 
 ---
@@ -338,9 +368,16 @@ Available on every command:
 |---|---|---|
 | `--data-dir <path>` | `$MNEMON_DATA_DIR` or `$HOME/.mnemon` | base data directory |
 | `--store <name>` | (auto, see §9) | named memory store (overrides env and `active` file) |
-| `--readonly` | `false` | open DB read-only with `journal_mode=OFF` (§4.5) |
+| `--readonly` | `false` | open an immutable snapshot (§4.5); commands that write are refused |
+| `--embed-model <name>` | `$MNEMON_EMBED_MODEL` or `nomic-embed-text` | embedding model |
 | `--version` / `-v` | | print version and exit 0 |
 | `--help` / `-h` | | print command help and exit 0 |
+
+Global flags may come before or after the command (`mnemon status --store work`). A positional argument that happens to equal a command name is an argument, not a command: `mnemon remember status is link` stores `status is link`.
+
+With `--readonly`, writing commands fail with `<action> is unavailable with --readonly: database writes are disabled`. Reads work but record nothing.
+
+A `--limit` below 1 is an error: `--limit must be at least 1, got <n>`.
 
 **Help text** is generated from the command tree; minor wording differences from upstream are acceptable so long as flag names, defaults, and value formats match.
 
@@ -361,11 +398,13 @@ Stores a new insight. `content` is the concatenation of all positional args sepa
 | `--tags` | `""` | comma-separated; each tag ≤ 100 chars; ≤ 20 tags |
 | `--entities` | `""` | comma-separated; each ≤ 200 chars; ≤ 50 entries |
 | `--source` | `user` | free text, conventionally `user`/`agent`/`external` |
-| `--no-diff` | `false` | skip diff/dedup (§7.3); always inserts as `ADD` |
+| `--entity-mode` | `merge` | `merge` (given plus extracted), `provided` (given only), `auto` (extracted only) |
+| `--no-diff` | `false` | skip the diff and the exact-duplicate check; always inserts, `diff_suggestion` is `ADD` |
+| `--judge` | `false` | classify semantic candidates (§8.6) |
 
-**Length error**: content > 8000 chars → `content too long (<n> chars, max 8000); consider chunking into multiple remember calls`. Exit non-zero.
+**Length error**: content > 8000 bytes → `content too long (<n> chars, max 8000); consider chunking into multiple remember calls`. Exit non-zero.
 
-**JSON output, `action=skipped` (DUPLICATE):**
+**JSON output, `action=skipped`** (an active insight has byte-identical content):
 
 ```json
 {
@@ -377,7 +416,7 @@ Stores a new insight. `content` is the concatenation of all positional args sepa
 }
 ```
 
-**JSON output, `action=added` or `action=updated`:**
+**JSON output, `action=added`:**
 
 ```json
 {
@@ -387,8 +426,8 @@ Stores a new insight. `content` is the concatenation of all positional args sepa
   "importance": <int>,
   "tags": ["..."],
   "entities": ["..."],
-  "action": "added" | "updated",
-  "diff_suggestion": "ADD" | "CONFLICT" | "UPDATE",
+  "action": "added",
+  "diff_suggestion": "ADD" | "DUPLICATE" | "CONFLICT" | "UPDATE",   // advisory, §7.3
   "created_at": "<RFC3339>",
   "edges_created": {
     "temporal": <int>,
@@ -398,7 +437,8 @@ Stores a new insight. `content` is the concatenation of all positional args sepa
   },
   "semantic_candidates": [
     { "id": "...", "content": "...", "category": "...",
-      "similarity": 0.0, "auto_linked": false }
+      "similarity": 0.0, "auto_linked": false,
+      "judgment": { "relation": "supersedes", "probability": 0.877 } }   // only with --judge
   ],
   "causal_candidates": [
     { "id": "...", "content": "...", "category": "...",
@@ -408,11 +448,11 @@ Stores a new insight. `content` is the concatenation of all positional args sepa
   "embedded": <bool>,
   "effective_importance": <float>,
   "auto_pruned": <int>,
-  "replaced_id": "<id>"            // only when action=updated
+  "auto_pruned_ids": ["..."]
 }
 ```
 
-JSON serializer must indent with two spaces and emit a trailing newline (matches `json.NewEncoder(os.Stdout).SetIndent("", "  ").Encode(...)`). All other commands use the same encoder.
+JSON serializer must indent with two spaces and emit a trailing newline (matches `json.NewEncoder(os.Stdout).SetIndent("", "  ").Encode(...)`). All other commands use the same encoder, except the single-line output of `--brief` and `triage`.
 
 `semantic_candidates` and `causal_candidates` are always present as arrays (never null); `[]` when empty.
 
@@ -420,16 +460,40 @@ JSON serializer must indent with two spaces and emit a trailing newline (matches
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--cat` | `""` | filter by category (only used in `--basic` mode) |
-| `--source` | `""` | filter by source (only used in `--basic` mode) |
+| `--cat` | `""` | keep only this category, in both modes |
+| `--source` | `""` | keep only this source, in both modes |
 | `--limit` | `10` | max results |
 | `--basic` | `false` | use SQL LIKE matching instead of intent-aware recall |
 | `--intent` | `""` | override intent: `WHY`, `WHEN`, `ENTITY`, `GENERAL` |
+| `--verbose` | `false` | full insight objects, signals and `meta` |
+| `--brief` | `false` | short excerpts on one line; not with `--verbose` |
+| `--excerpt-chars` | `240` | excerpt length for `--brief`, at least 1 |
+| `--judge` | `false` | drop results judged irrelevant (§8.6); ignored with a warning in `--basic` mode |
+| `--judge-min` | `0.5` | minimum judged relevance, 0..1 |
 | `--smart` | (hidden, deprecated, no-op) | accepted for backward compat; not advertised |
 
 **Basic mode** (`--basic`) output is a JSON array of `Insight` objects, ordered `importance DESC, created_at DESC`, limited to `--limit`. SQL: `WHERE deleted_at IS NULL AND content LIKE '%<query>%' [AND category = ?] [AND source = ?]`.
 
-**Smart mode** (default) output (`RecallResponse`):
+**Smart mode** (default) output:
+
+```json
+{
+  "results": [
+    {
+      "id": "...", "content": "...", "category": "...", "importance": <int>,
+      "intent":      "WHY" | "WHEN" | "ENTITY" | "GENERAL",
+      "matched_via": "keyword" | "vector" | "time" | "hybrid" | "<edge-type>",
+      "confidence":  "low" | "medium" | "high",   // score < 0.25, < 0.6, else
+      "score":       <float, 3 decimals>,
+      "superseded":  true,                        // omitted when false
+      "relevance":   <float, 3 decimals>          // only when judged
+    }
+  ],
+  "hint": "sparse_results"                        // omitted when empty
+}
+```
+
+**`--verbose`** output:
 
 ```json
 {
@@ -437,14 +501,11 @@ JSON serializer must indent with two spaces and emit a trailing newline (matches
     {
       "insight": { /* full Insight object */ },
       "score":   <float>,
-      "intent":  "WHY" | "WHEN" | "ENTITY" | "GENERAL",
-      "via":    "keyword" | "vector" | "time" | "hybrid" | "<edge-type>",
-      "signals": {
-        "keyword":    <float>,
-        "entity":     <float>,
-        "similarity": <float>,
-        "graph":      <float>
-      }
+      "intent":  "...",
+      "via":     "...",
+      "signals": { "keyword": <float>, "entity": <float>, "similarity": <float>, "graph": <float> },
+      "superseded": true,                         // omitted when false
+      "relevance":  <float, 3 decimals>           // only when judged
     }
   ],
   "meta": {
@@ -452,12 +513,20 @@ JSON serializer must indent with two spaces and emit a trailing newline (matches
     "intent_source": "auto" | "override",
     "anchor_count":  <int>,
     "traversed":     <int>,
-    "hint":          "sparse_results"   // omitted when empty
+    "hint":          "sparse_results"             // omitted when empty
   }
 }
 ```
 
-Both modes increment `access_count` (and `last_accessed_at`) for each returned insight.
+**`--brief`** output (also for `--basic` and `search`), on one line:
+
+```json
+{"results":[{"id":"...","excerpt":"...","category":"...","score":0.42,"confidence":"medium","superseded":true}],"hint":"sparse_results","detail_command":"mnemon show <id>"}
+```
+
+An excerpt has its whitespace collapsed to single spaces and is cut to `--excerpt-chars` characters, the last being `…`. `score` and `confidence` are absent in `--basic` mode, `confidence` is absent for `search`, `relevance` appears when judged, and `detail_command` is absent when there are no results.
+
+Both modes record the read (§10.4).
 
 #### `mnemon search <query...>`
 
@@ -467,7 +536,34 @@ Token-scored keyword search (no graph traversal).
 |---|---|
 | `--limit` | `10` |
 
+Also accepts `--brief` and `--excerpt-chars` as in `recall`.
+
 Output: JSON array of `{id, content, category, importance, tags, score}`. Score = `|intersection(query_tokens, content_tokens)| / |query_tokens|` (§7.1). Sort by score desc; tie-break by importance desc.
+
+#### `mnemon show <id>`
+
+Print one full `Insight` object. Records the read as `show`. Error if missing or deleted: `insight <id> not found`.
+
+#### `mnemon triage <id...>`
+
+Suggest which recalled insights to include, by comparing their stored embeddings with examples the caller labeled. It calls no model and records nothing.
+
+| Flag | Default | Validation |
+|---|---|---|
+| `--used <id>` | | repeatable; at least one |
+| `--skipped <id>` | | repeatable; at least one |
+| `--min-similarity` | `0.85` | in (0, 1] |
+| `--min-margin` | `0.05` | in [0, 2] |
+
+1 to 128 candidates, at most 128 examples, and all IDs distinct and nonempty. All rows are read as one snapshot. An example that cannot be compared is an error, `invalid triage example "<id>": <reason>`, because losing one side would bias every result.
+
+For each candidate, take the most similar example on each side (first listed wins ties). Output, on one line:
+
+```json
+{"results":[{"id":"...","decision":"include","used":{"id":"...","similarity":0.97},"skipped":{"id":"...","similarity":0.41}}]}
+```
+
+`decision` is `include`, `skip` or `abstain`. An abstention has a `reason`: `unavailable`, `superseded`, `no_embedding`, `invalid_embedding`, `dimension_mismatch` (these omit `used`/`skipped`), `no_support` (the better similarity is below the minimum) or `ambiguous` (the margin is below the minimum, or a tie). Comparisons allow a roundoff of 1e-12.
 
 #### `mnemon link <source_id> <target_id>`
 
@@ -477,7 +573,7 @@ Output: JSON array of `{id, content, category, importance, tags, score}`. Score 
 | `--weight` | `0.5` | float 0..1 |
 | `--meta` | `""` | optional JSON object string; merged into edge metadata |
 
-Validates both IDs reference active insights. Always creates a **bidirectional** pair: `(source→target)` and `(target→source)`, both with the given type, weight, metadata (forced `created_by: "claude"`).
+Validates both IDs reference active insights. Creates `(source→target)` and, for every type except `supersedes`, the mirrored `(target→source)`, with the given type, weight and metadata (forced `created_by: "claude"`). For `supersedes` the source is the newer insight; a self-link is an error.
 
 Output:
 ```json
@@ -506,7 +602,7 @@ Soft-delete the insight (sets `deleted_at`, removes its edges). Output:
 ```json
 { "id": "...", "status": "deleted", "message": "Insight soft-deleted successfully" }
 ```
-Error if ID missing or already deleted.
+Error if ID missing or already deleted. Links around the insight are kept as described in §5.6.
 
 #### `mnemon gc`
 
@@ -515,6 +611,9 @@ Error if ID missing or already deleted.
 | `--threshold` | `0.5` |
 | `--limit` | `20` |
 | `--keep <id>` | `""` |
+| `--compact` | `false` |
+
+**Compact mode** (`--compact`): rewrite the database file with `VACUUM`, which speeds up cold recalls. Log `gc_compact`. Output `{"status":"compacted","bytes_before":<int>,"bytes_after":<int>}`. Takes precedence over `--keep`.
 
 **Keep mode** (when `--keep` is set): boost the insight's `access_count` by 3, refresh `last_accessed_at` and `updated_at`, recompute `effective_importance`. Log `gc_keep`. Output:
 ```json
@@ -543,7 +642,7 @@ Error if ID missing or already deleted.
       "immune":               false
     }
   ],
-  "max_insights": 1000,
+  "max_insights": 1000,                 // the configured cap; 0 = none (§7.7.5)
   "actions": {
     "purge": "mnemon forget <id>",
     "keep":  "mnemon gc --keep <id>"
@@ -564,13 +663,17 @@ Error if ID missing or already deleted.
   "total_insights":  <int>,
   "embedded":        <int>,
   "coverage":        "<int>%",          // "0%" when total=0
-  "ollama_available": <bool>,
+  "embedding_available": <bool>,        // the configured model returned a vector
+  "ollama_available": <bool>,           // the provider answered discovery (§8.2)
+  "protocol":        "ollama" | "openai",
   "model":           "nomic-embed-text"
 }
 ```
+The two availability fields differ when the server runs but the model is missing. Only this command pays for the extra probe.
+
 Coverage is formatted as `"<n>%"` where `n = round(embedded / max(total,1) * 100)`.
 
-**Single-insight mode** (positional `<id>`): embed the insight's content via Ollama, store the blob. Errors if Ollama unavailable. Output:
+**Single-insight mode** (positional `<id>`): embed the insight's content via Ollama, store the blob. Errors if no provider is available (§8.4). Output:
 ```json
 { "status":"embedded", "id":"<id>", "dimension": <int>, "model":"<name>" }
 ```
@@ -637,6 +740,41 @@ TIME                  OP        INSIGHT   DETAIL
 
 Empty oplog: print exactly `No operations recorded yet.\n`.
 
+#### `mnemon receipt`
+
+`--limit` (default 20). Export recent operations without their contents: IDs and details appear only as SHA-256 hashes.
+
+```json
+{
+  "schema": "mnemon.memory.receipt.v1", "generated_at": "...", "store": "...", "limit": 20, "count": 1,
+  "privacy": { "raw_detail_included": false, "hash_algorithm": "sha256", "note": "..." },
+  "events": [ { "event_name": "mnemon.memory.operation.observed", "operation": "...", "created_at": "...",
+                "insight_id_hash": "...", "detail_hash": "...", "detail_present": true } ]
+}
+```
+
+#### `mnemon import <file>`
+
+Import a memory draft. `--dry-run` validates without writing; `--no-diff` skips the exact-duplicate check.
+
+Draft: `{"schema_version":"1","source":"...","insights":[{content, category, importance, tags, entities, source, created_at}],"edges":[{source_index, target_index, edge_type, weight, reason}]}`. Only `content` is required per insight. Defaults: `general`, `3`, source `import`, edge weight `0.5`. Validation covers the whole file before anything is written; errors start with `invalid draft:`.
+
+Each insight is written in its own transaction with entity mode `merge` and without automatic temporal edges. A byte-identical active insight is skipped (`import-skip`) and its ID stands in for the draft's index in `edges`. A final transaction inserts the explicit edges, rebuilds the temporal backbone around the imported insights, refreshes their importance and prunes.
+
+Output: `{imported, updated, skipped, errors, edges_inserted, auto_pruned, auto_pruned_ids, results:[{index, id, content, action, error}]}`. `updated` is always 0.
+
+#### `mnemon event emit <topic>`
+
+Kept in the C++ port only: upstream removed this command. Append one lifecycle event to the harness event log (`<root>/.mnemon/events.jsonl`). Flags: `--root` (`.`), `--payload` (JSON object), `--correlation-id`, `--loop`, `--host`. The topic is dotted lowercase, such as `session.started`. Prints `emitted <id>` and `path: <file>`.
+
+#### `mnemon update`
+
+Handled by the npm launcher. In the binary itself it fails: `this Mnemon installation is not managed by npm; migrate once with: npm install --global @mnemon-dev/mnemon@latest`.
+
+#### `mnemon web`
+
+`--port` (default 8484, 0 picks a free one). Serves the workspace described in §16.
+
 #### `mnemon store list`
 
 Print one store name per line, each prefixed by `* ` (active) or `  ` (inactive). Empty:
@@ -661,8 +799,8 @@ Error if store does not exist. Error if `<name>` resolves as the active store (`
 
 | Flag | Default |
 |---|---|
-| `--target` | `""` (auto-detect) — values: `claude-code`, `openclaw` |
-| `--global` | `false` — install to `~/.claude` / `~/.openclaw` instead of project-local |
+| `--target` | `""` (auto-detect) — values in §12.2 |
+| `--global` | `false` — install to the user-level directory instead of the project |
 | `--eject` | `false` — uninstall mode |
 | `--yes` | `false` — non-interactive: accept defaults |
 
@@ -682,12 +820,12 @@ Output: set of distinct lowercase tokens
 ```
 
 1. Lowercase the input.
-2. Walk the string rune-by-rune.
+2. Walk the string code point by code point.
 3. **CJK runes** (Unicode `Han` script — code points in CJK Unified Ideographs and related blocks):
    - Buffer them. When the run ends (or string ends), emit *character bigrams* (consecutive 2-rune slices).
    - If the run is exactly 1 rune long, emit that single rune as a token.
-4. **Letters and digits** (Unicode letter/digit categories): accumulate into the current word.
-5. **Anything else** (whitespace, punctuation, symbols): terminates the current word. Emit it if non-empty and not in the stopword list (§7.1.1).
+4. **Letters and digits** (Unicode letter and decimal digit categories): accumulate into the current word. **Combining marks** (vowel signs, accents) and the zero-width joiners used inside words continue a word that has already started; they never start one. Variation selectors only choose how a symbol is drawn, so they separate words.
+5. **Anything else** (whitespace, punctuation in any script such as `’ ， 。`, symbols): terminates the current word. Emit it if non-empty and not in the stopword list (§7.1.1).
 6. Deduplicate by inserting into a set.
 
 Token weights: every emitted token contributes 1.0 (set semantics — no count). Tokens that are present in the stopword list are dropped *before* deduplication (so an all-stopword query produces an empty set).
@@ -722,6 +860,8 @@ Used to populate `insight.entities` (merged with anything the LLM passed via `--
 
 For each match, take the **last** capture group (or the whole match for the URL pattern, which has no group).
 
+A match of pattern 3 counts only if it contains an ASCII letter and has at least one dot-separated segment longer than one character. That rejects numbers, versions and addresses (`0.52`, `127.0.0.1`) and forms like `e.g` or `p.4`.
+
 #### 7.2.2 Acronym Stopwords
 
 After regex extraction, drop any candidate that matches a member of the acronym stopword set (case-sensitive ALLCAPS):
@@ -731,7 +871,16 @@ IN ON AT TO BY OR AN IF IS IT OF AS DO NO SO UP WE HE MY BE GO
 THE AND FOR ARE BUT NOT YOU ALL CAN HER WAS ONE OUR OUT HAS HAD
 HOW MAN NEW NOW OLD SEE WAY MAY SAY SHE TWO USE BOY DID GET HIM
 HIS LET PUT TOP TOO ANY
+
+OK YES TRUE FALSE ONLY BOTH NEVER ALWAYS MUST STILL SAME ALSO EVERY OTHER OWN
+REAL WORTH HARD FULL EMPTY ZERO KEEP SKIP LEFT WITH FROM THAT THIS THAN WHAT
+WHY DOES CANNOT NEEDS BEFORE AFTER FIRST SECOND THIRD FINAL THREE FOUR FIVE
+HIGH PASS FAIL FAILED FIX FIXED DONE WRONG STALE ARMED OPEN CLOSED FOUND SENT
+SAFE CLEAN VERIFY CHECK REVIEW DRAFT PROOF NOTE NOTES LESSON RULE FACT FACTS
+DEFECT CAUSE GOTCHA TRAP BUG ISSUE ERROR
 ```
+
+The second block holds ordinary words written in capitals for emphasis. Words that double as technical names (`HEAD`, `POST`, `PATH`, `HOME`, `REST`) are deliberately absent.
 
 #### 7.2.3 Tech Dictionary
 
@@ -756,53 +905,56 @@ Mnemon:       MAGMA MCP RLM
 
 Match is case-sensitive and exact-token (no substring). Implementations should hold this as a hash set.
 
-#### 7.2.4 Output Order
+#### 7.2.4 Known Entities
 
-`extracted = (regex matches in pattern order, then dictionary matches in dictionary-iteration order)`, deduplicated preserving first occurrence. When merged with LLM-provided entities (passed via `--entities`), provided entities come first (also deduped).
+Entities already stored on active insights widen extraction. Add any capitalized token (`\b([A-Z][a-zA-Z0-9]+)\b`), then any `[a-zA-Z0-9]+` word, that exactly matches a known entity and is not an acronym stopword.
 
-### 7.3 Diff / Dedup (§5 of `remember`)
+#### 7.2.5 Result
+
+`extracted` = regex matches in pattern order, then dictionary matches, then known entities, deduplicated keeping the first occurrence. `--entity-mode` decides the final list:
+
+- `merge` (default): provided entities first, then extracted ones.
+- `provided`: provided entities only.
+- `auto`: extracted entities only.
+
+When an extraction model ran (§8.5), the result is instead the model's entities followed by `extracted` computed **without** pattern 2 (acronyms), the one pattern that guesses.
+
+### 7.3 Diff
+
+The diff produces the advisory `diff_suggestion` of `remember`. It never decides whether the memory is stored: only byte-identical content is skipped (§2.3).
 
 Inputs: new content string, all active insights, optional new embedding vector, optional pre-loaded existing embeddings.
 
-**Step 1** — Keyword candidates: run §7.1 keyword search across all active insights, return top 5 (parameter `Limit`, default 5).
+**Step 1** — Keyword candidates: run keyword search across all active insights, return top 5 (parameter `Limit`, default 5).
 
 **Step 2** — Score each candidate:
-- `tokenSim` = symmetric token overlap = `max(|A∩B|/|A|, |A∩B|/|B|)` over tokenized content (§7.1, this metric is `ContentSimilarity` not the asymmetric `KeywordSearch` score).
+- `tokenSim` = Jaccard similarity `|A∩B| / |A∪B|` over tokenized content (§7.1).
 - `cosineSim` = cosine similarity between new and existing embedding if both present, else 0.
-- **Combined**: `similarity = tokenSim`; if `cosineSim ≥ 0.7` and `cosineSim > tokenSim`, use `cosineSim` instead.
+- **Combined**: `similarity = tokenSim`; if `cosineSim ≥ 0.85` and `cosineSim > tokenSim`, use `cosineSim` instead. Below 0.85, unrelated texts from one domain cluster together.
 
-**Step 3** — Cosine fan-out: if a query embedding exists, also evaluate cosine against every existing embedded insight not yet in the candidate set; keep those with `cosineSim ≥ 0.7`; sort desc; take top `Limit`. For each, recompute the combined similarity. Drop entries that classify as `ADD`.
+**Step 3** — Cosine fan-out: if a query embedding exists, also evaluate cosine against every embedded insight not yet in the candidate set; keep those with `cosineSim ≥ 0.85`; sort desc; take top `Limit`. For each, recompute the combined similarity. Drop entries that classify as `ADD`.
 
-**Step 4** — Classify each candidate:
-
-```
-similarity < 0.5                                         → ADD
-otherwise, if any negation keyword in either text        → CONFLICT
-otherwise, similarity > 0.9                              → DUPLICATE
-otherwise                                                → UPDATE
-```
-
-Negation keyword set:
-```
-not, no longer, don't, doesn't, never, switched from, instead of, rather than,
-replaced, deprecated,
-不, 没有, 不再, 放弃, 替换, 取消
-```
-Substring match in lowercased text.
-
-**Step 5** — Overall suggestion:
-- Default: take the suggestion of the strongest (first, highest-similarity) match, or `ADD` if no matches.
-- **Override**: if any candidate is `DUPLICATE`, the overall suggestion is `DUPLICATE`. (Stronger signal wins.)
-
-**Output**: `{Suggestion, Matches[]}` — drives the `remember` action mapping:
+**Step 4** — Classify each candidate, first rule that applies. `extension` means the new text is more than 25% longer (in bytes) than the existing one.
 
 ```
-DUPLICATE                  → action="skipped"
-CONFLICT or UPDATE         → action="updated"  (and replaced_id = matches[0].id)
-ADD or no matches          → action="added"
+similarity < 0.5                                               → ADD
+tokenSim > 0.9 and not extension                               → restatement
+similarity ≥ 0.7 and a state-change phrase in either text      → CONFLICT
+similarity > 0.9 and not extension                             → restatement
+otherwise                                                      → UPDATE
+
+restatement = CONFLICT if exactly one of the two texts is negated, else DUPLICATE
 ```
 
-`replaced_id` is the ID of the first (strongest) match.
+State-change phrases, matched as substrings of the lowercased text:
+```
+no longer, don't, doesn't, never, switched from, instead of, rather than,
+replaced, deprecated, 不再, 放弃, 替换, 取消
+```
+
+A text is *negated* if it contains one of these as a whole word by Unicode word boundaries: `not no never cannot without none`, or a contraction ending in `n't` or `n’t`. "X is allowed" and "X is not allowed" have the same tokens, so this has to be read from the original text. It applies only to restatements: a bare "not" in longer prose does not make a conflict.
+
+**Step 5** — Sort matches by similarity descending. The overall suggestion is that of the strongest match, or `ADD` without matches. If any match is `DUPLICATE`, the overall suggestion is `DUPLICATE`.
 
 ### 7.4 Edge Engine
 
@@ -873,6 +1025,8 @@ Constants: `autoSemanticThreshold = 0.80`, `maxAutoSemanticEdges = 3`.
 
 Requires embeddings. Skipped if the new insight has no embedding.
 
+Equal similarities are ordered by insight ID, here and in §7.4.5, so results do not depend on map order.
+
 1. Iterate the embed cache (or query `GetAllEmbeddings`). For each `(otherID, otherVec)` where `otherID != new.ID`:
    - Compute `cosSim = cosine(insightVec, otherVec)`.
    - If `cosSim ≥ 0.80`, add to candidates.
@@ -889,7 +1043,7 @@ If embeddings available:
 3. Filter out any whose insight is missing or soft-deleted (defensive: the cache may have entries pruned mid-transaction).
 4. If the filtered result is non-empty, return it; else fall through to token overlap.
 
-Token-overlap fallback: load all active insights, compute `ContentSimilarity` (§7.3) vs each, keep those `≥ 0.10`, top 5.
+Token-overlap fallback: load all active insights, compute `ContentSimilarity` = `max(|A∩B|/|A|, |A∩B|/|B|)` over tokens vs each, keep those `≥ 0.10`, top 5.
 
 #### 7.4.6 Causal Candidates (read-only, for JSON response)
 
@@ -911,22 +1065,39 @@ Used by `mnemon related` and the candidates above.
 
 ### 7.5 Intent Detection
 
-Detect intent from a query string. Lowercase before regex. Compute three counts:
+Lexical cues in specific languages, not semantic understanding. Two mechanisms run on the lowercased query.
+
+**Keyword counts** (English and Chinese). English cues need word boundaries on both sides; Chinese cues match anywhere:
 
 ```
-why    = count of matches for: \b(why|reason|because|cause|motivation|rationale)\b
-                              | (为什么|原因|理由)
-when   = count of matches for: \b(when|time|date|before|after|during|timeline|history|sequence)\b
-                              | (什么时候|何时|时间|之前|之后)
-entity = count of matches for: \b(what is|who is|tell me about|describe|about)\b
-                              | (是什么|谁是|关于|介绍)
+why    : why reason because cause motivation rationale
+         为什么 為什麼 為甚麼 原因 理由
+when   : when timeline time date before after during history sequence
+         什么时候 什麼時候 甚麼時候 何时 何時 时间 時間 之前 之后 之後
+entity : "what is" "who is" "tell me about" describe about
+         是什么 是什麼 是甚麼 谁是 誰是 关于 關於 介绍 介紹
 ```
 
-Decision rule (in order):
-- If `why > when` and `why > entity` and `why > 0` → `WHY`.
-- Else if `when > why` and `when > entity` and `when > 0` → `WHEN`.
-- Else if `entity > 0` → `ENTITY`.
-- Else → `GENERAL`.
+**Question forms** (whole words; a space matches any run of spaces). Quoted and code spans, Arabic vowel marks and tatweel are removed first:
+
+| Language | WHY | WHEN | ENTITY |
+|---|---|---|---|
+| Hindi | क्यों, क्यूँ, किसलिए | कब | क्या है/हैं, कौन है/हैं |
+| Spanish | por qué | cuándo | qué es, quién es |
+| Arabic | لماذا | متى | ما هو/هي, من هو/هي |
+| French | pourquoi | quand | qu'est-ce que, qu'est ce que, qui est, c'est quoi |
+| Bengali | কেন | কখন, কবে | কী, কি, কে, only as the last word |
+| Portuguese | por que, por quê | quando | o que é, quem é |
+| Indonesian | mengapa, kenapa | kapan | apa itu, siapa itu |
+| Russian | почему, зачем | когда | что такое, кто такой/такая/такие |
+| German | warum, wieso, weshalb | wann | was ist/sind, wer ist/sind |
+
+Accents match in precomposed and decomposed form, and `'` and `’` are equivalent.
+
+Decision:
+1. If question forms of different intents match → `GENERAL`.
+2. If question forms give one intent → that intent, unless a keyword count for a different intent is positive, then `GENERAL`.
+3. Otherwise by keyword counts: `WHY` if `why` is strictly the largest; else `WHEN` if `when` is strictly the largest; else `ENTITY` if `entity > 0`; else `GENERAL`.
 
 Override via `--intent`: parse case-insensitively, accept `WHY|WHEN|ENTITY|GENERAL` only.
 
@@ -939,7 +1110,7 @@ ENTITY:  entity=0.55  semantic=0.30 temporal=0.05 causal=0.10
 GENERAL: temporal=0.25 semantic=0.25 causal=0.25 entity=0.25
 ```
 
-Used as `φ(edgeType, intent)` in beam-search transitions.
+Used as `φ(edgeType, intent)` in beam-search transitions. `supersedes` has no entry and so adds no structural score.
 
 #### 7.5.2 Intent → Traversal Parameters
 
@@ -952,7 +1123,11 @@ GENERAL: beamWidth=10 maxDepth=4 maxVisited=500
 
 ### 7.6 Intent-Aware Recall (`IntentAwareRecall`)
 
-Inputs: query string, optional query embedding, query entities (extracted via §7.2 from the query), `limit`, optional intent override.
+Inputs: query string, optional query embedding, query entities (extracted via §7.2 from the query), `limit`, optional intent override, optional category and source.
+
+**Filters** apply to the pool of insights before anything is ranked, so `limit` counts matching insights only. The beam search neither returns nor passes through insights outside the filter.
+
+**Ties** never depend on map order: equal vector similarities, equal transitions and equal final results are ordered by insight ID as noted below.
 
 **Step 1 — Intent**: per §7.5. `intent_source = "auto"` or `"override"`.
 
@@ -984,6 +1159,8 @@ Normalize: divide all anchor scores by `max(score)` so the highest-ranked anchor
 
 **Step 3 — Beam search from each anchor**: per §7.5.2 traversal params. Constants: `λ₁ = 1.0` (structural), `λ₂ = 0.4` (semantic).
 
+Process anchors in ID order. Rank each node's transitions once by score gain descending, then neighbor ID, then edge type.
+
 For each anchor, run an independent beam search seeded with `(anchor.id, anchor.score, depth=0)`:
 
 - Maintain a `scoreMap` (id → best-known score), `viaMap` (id → via label, "<edge-type>" once a node is reached via traversal), `insightMap` (id → resolved insight).
@@ -991,7 +1168,7 @@ For each anchor, run an independent beam search seeded with `(anchor.id, anchor.
   - For each edge incident to the current node (treat undirected):
     - `neighborID = the other endpoint`.
     - `structural = weights[edge.edge_type] * edge.weight`.
-    - `semantic = cosine(queryVec, neighborVec)` if both present, else 0.
+    - `semantic = max(0, cosine(queryVec, neighborVec))` if both present, else 0.
     - `neighborScore = currentScore + λ₁ * structural + λ₂ * semantic`.
     - If `neighborScore > scoreMap[neighborID]` (or absent), update scoreMap / viaMap (via = edge.edge_type) / insightMap.
     - If neighbor not yet visited in this beam, mark visited, push onto next-level heap.
@@ -1018,13 +1195,15 @@ else:
     final = 0.45*kwScore + 0.25*entScore + 0   *simScore + 0.30*graphScore
 ```
 
-Sort by `final` desc; tie-break by `importance` desc. Truncate to `limit`.
+If the insight is the target of any `supersedes` edge, multiply `final` by `0.25` and mark the result `superseded`. It stays reachable but stops outranking what replaced it. If that lookup fails, recall fails: serving corrected content without its marker is worse.
+
+Sort by `final` desc; tie-break by `importance` desc, then ID ascending. Truncate to `limit`.
 
 **Step 5 — WHY topological sort**: if intent is `WHY`, reorder results so causes come before effects.
 
 - Build the adjacency among the result-set IDs from `causal` edges only (`source → target` means source causes target).
-- Apply Kahn's algorithm with a max-heap tiebreaker on `final` score.
-- Append any remaining nodes (cycle members) at the end in original score order.
+- Apply Kahn's algorithm; among available nodes take the one ranked highest in step 4.
+- Append any remaining nodes (cycle members) at the end in their original order.
 
 **Step 6 — Hint**: `hint = "sparse_results"` if `len(results) == 0` or (`limit > 0` and `len(results) < limit/2`); else hint is omitted from the JSON.
 
@@ -1104,17 +1283,25 @@ Returns `(candidates, total_active_count)`.
 
 Run inside the `remember` transaction (or wrap a fresh transaction if not already in one).
 
+Configuration, read at call time:
+
+| Var | Default | Meaning |
+|---|---|---|
+| `MNEMON_MAX_INSIGHTS` | `1000` | capacity; `0` or below switches auto-pruning off; an unparseable value warns and is ignored |
+| `MNEMON_AUTO_PRUNE_MIN_AGE` | `24h` | grace period for new rows: a Go duration (`30m`, `1h30m`), days (`7d`), or `0` for none; invalid or negative values warn and use the default |
+
 1. `total = SELECT COUNT(*) FROM insights WHERE deleted_at IS NULL`.
-2. If `total ≤ maxInsights`, return 0.
+2. If `total ≤ maxInsights`, return nothing.
 3. `excess = min(total - maxInsights, PruneBatchSize)`.
-4. Pick prune candidates:
+4. Pick prune candidates, where `<cutoff>` is now minus the grace period:
    ```sql
    SELECT id FROM insights
     WHERE deleted_at IS NULL AND importance < 4 AND access_count < 3
       AND id NOT IN (<excludeIDs>)
-    ORDER BY effective_importance ASC LIMIT <excess>
+      AND julianday(COALESCE(stored_at, created_at)) <= julianday(<cutoff>)
+    ORDER BY effective_importance ASC, created_at ASC, id ASC LIMIT <excess>
    ```
-5. For each id: soft-delete (set `deleted_at`, `updated_at`) + delete its edges. Return count actually pruned.
+5. For each id: soft-delete it (§5.6) and record a `prune` operation in the same transaction. Unlike other operations this one is not best-effort: if it cannot be recorded, the pruning rolls back. Return the pruned IDs.
 
 #### 7.7.6 BoostRetention (used by `gc --keep`)
 
@@ -1133,7 +1320,7 @@ Then `RefreshEffectiveImportance(id)`.
 ## 8. Embedding Subsystem (Optional)
 
 The embedding subsystem is **optional**. The binary must function fully without it. Detection is at runtime,
-per invocation. Ollama is the default API; llama.cpp's OpenAI-compatible embedding API can be selected explicitly.
+per invocation. Ollama is the default API. OpenAI-compatible servers are supported, and llama.cpp has its own mode.
 
 ### 8.1 Configuration
 
@@ -1141,17 +1328,30 @@ Environment variables:
 
 | Var | Default | Meaning |
 |---|---|---|
-| `MNEMON_EMBED_API` | `ollama` | `ollama` or `llama.cpp` |
+| `MNEMON_EMBED_PROTOCOL` | auto | `ollama` or `openai`; auto picks `openai` when the endpoint path ends in `/v1`. An invalid value warns and falls back to auto |
+| `MNEMON_EMBED_API` | unset | C++ port only: `ollama` or `llama.cpp`; overrides the protocol |
 | `MNEMON_EMBED_ENDPOINT` | `http://localhost:11434` | Embedding server base URL |
 | `MNEMON_EMBED_MODEL` | `nomic-embed-text` | Model name sent to the API |
 | `MNEMON_EMBED_DIMENSIONS` | unset (use model native) | Optional positive output dimension |
+| `MNEMON_EMBED_API_KEY` | unset | Bearer token for OpenAI-compatible servers; never sent to Ollama |
+| `MNEMON_EMBED_KEEP_ALIVE` | unset | Passed to Ollama as `keep_alive`, unchanged |
+
+`--embed-model` overrides `MNEMON_EMBED_MODEL`.
+
+**Proxies.** Requests to a remote endpoint follow `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Loopback endpoints never use a proxy: a system proxy would misroute them. This applies to every model client.
+
+**HTTPS** endpoints need a build with OpenSSL. Without it the provider counts as unavailable.
 
 ### 8.2 Availability Probe
 
-The availability path is `GET <endpoint>/api/tags` for Ollama and `GET <endpoint>/health` for llama.cpp.
-The timeout is 2 seconds. The service is available iff the response status is 200.
+The availability path is `GET <endpoint>/api/tags` for Ollama, `GET <endpoint>/models` for OpenAI-compatible
+servers and `GET <endpoint>/health` for llama.cpp. The timeout is 2 seconds. The service is available iff the
+response status is 200.
 
-The probe runs at the start of `remember`, `recall`, and `embed --status`. The 2-second cap prevents an unresponsive Ollama from blocking the CLI.
+Some OpenAI-compatible providers have no models route. For those, a 404, 405 or 501 falls back to embedding a
+short text with a separate 10-second timeout. Authentication, quota and server errors still mean unavailable.
+
+The probe runs at the start of `remember`, `recall`, `import` and `embed`. The 2-second cap prevents an unresponsive server from blocking the CLI.
 
 ### 8.3 Embed Request
 
@@ -1159,9 +1359,19 @@ Ollama:
 
 ```
 POST <endpoint>/api/embed
-Body: { "model": "<model>", "input": "<text>", "dimensions": <int>? }
+Body: { "model": "<model>", "input": "<text>", "dimensions": <int>?, "keep_alive": "<value>"? }
 Response: { "embeddings": [[<float>, ...]] }
 ```
+
+OpenAI-compatible:
+
+```
+POST <endpoint>/embeddings
+Body: { "model": "<model>", "input": "<text>", "dimensions": <int>? }
+Response: { "data": [{ "embedding": [<float>, ...] }] }
+```
+
+These servers may treat `dimensions` as a hint, so their vector is accepted at any length.
 
 llama.cpp:
 
@@ -1177,21 +1387,60 @@ Response: { "data": [{ "embedding": [<float>, ...] }] }
 ```
 
 Use the document prefix for stored insight content and the query prefix for recall queries. These prefixes are
-required by Nomic v1.5. `dimensions` is included only when `MNEMON_EMBED_DIMENSIONS` is positive. If configured,
+required by Nomic v1.5 and are used only in llama.cpp mode. `dimensions` is included only when
+`MNEMON_EMBED_DIMENSIONS` is positive. If configured, except for OpenAI-compatible servers,
 the response vector length must match it. Because some llama-server versions ignore the OpenAI `dimensions`
 field, a longer llama.cpp response is truncated to its leading requested dimensions; a shorter response is an
 error. The command layer normalizes the resulting vector before storage or comparison.
 
-Timeouts: 5 s connect, 30 s overall request. Disable HTTP proxy resolution (this is a localhost call by default — system proxies must not be applied or the loopback connection will be misrouted).
+Timeouts: 5 s connect, 30 s read and write.
 
 ### 8.4 Optional, Not Required
 
 When the selected embedding service is unavailable:
 - `remember` proceeds without embedding (no error). The new row has NULL `embedding`.
-- `recall` runs without `simScore`; rerank weights redistribute (§7.6 step 4).
-- `mnemon embed <id>` and `mnemon embed --all` error with `embedding service not available at <endpoint>`.
+- `recall` runs without `simScore`; rerank weights redistribute (§7.6 step 4). If the provider is available but the query embedding fails, it also warns: `warning: query embedding failed for model "<model>"; continuing without vector similarity (check --embed-model or MNEMON_EMBED_MODEL and run 'mnemon embed --status')`.
+- `mnemon embed <id>` and `mnemon embed --all` error with `Ollama embedding provider not available at <endpoint> — install with: brew install ollama && ollama pull <model>` or `OpenAI-compatible embedding provider not available at <endpoint>`.
 - `mnemon embed --status` reports `embedding_available: false` but still emits the rest of the stats.
-  It also emits the legacy `ollama_available` field with the same value for compatibility.
+
+### 8.5 Entity Extraction Model
+
+Off unless `MNEMON_EXTRACT_MODEL` is set.
+
+| Var | Default | Meaning |
+|---|---|---|
+| `MNEMON_EXTRACT_MODEL` | unset (off) | model name |
+| `MNEMON_EXTRACT_ENDPOINT` | none, required | full URL to POST to |
+| `MNEMON_EXTRACT_API_KEY` | unset | Bearer token |
+| `MNEMON_EXTRACT_TIMEOUT` | `15s` | Go duration for the whole request; an invalid value warns and uses 15 s |
+
+`remember` and `import` ask it only when entities would otherwise come from extraction alone: mode `auto`, or mode `merge` with no entities given. The call comes after the duplicate check and before the transaction.
+
+Request: `{"model", "state": "<content>", "fields": {"entities": {"type": "list", "items": "text", "instructions": "..."}}}`.
+Reply: `{"answers": {"entities": {"type": "list", "value": ["..."]}}}`, or the same inside `{"success", "result"}`. Replies over 1 MiB are rejected.
+
+**Grounding.** A returned name is trimmed of surrounding spaces, quotes and separators, then kept only if it has at least two characters, one of them a letter, is at most 200 bytes, and occurs in the content as a whole token. An occurrence does not count if a word character touches it, directly or across one of `. - / \ : @`: `TW` is not a name in `zh-TW`, nor `v5.1` in `v5.1.0`. Han, kana and hangul do not count as word characters, since those scripts do not separate words. At most 50 names are kept. So the model can find names but not invent or shorten them.
+
+The names are combined as in §7.2.5. On failure the command warns once, `warning: entity extraction unavailable, using heuristic extraction: <reason>`, uses §7.2 alone, and does not ask again during that command. A missing endpoint warns `warning: entity extraction disabled: MNEMON_EXTRACT_MODEL is set but MNEMON_EXTRACT_ENDPOINT is not`. Reasons never contain the endpoint or any text from the server.
+
+### 8.6 Judge
+
+A decision model for second opinions, used only with `--judge`.
+
+| Var | Default | Meaning |
+|---|---|---|
+| `MNEMON_JUDGE_MODEL` | unset | model name; without it `--judge` warns and does nothing |
+| `MNEMON_JUDGE_ENDPOINT` | `http://localhost:11434` | base URL; `/v1/systemone` is appended, without repeating a part already there |
+| `MNEMON_JUDGE_API_KEY` | unset | Bearer token |
+| `MNEMON_JUDGE_TIMEOUT` | `15s` | budget for all requests of one command |
+
+Request: `{"model", "state", "questions": {"<name>": {"type": "noul" | "choice", "instructions", "criteria"?}}}`, at most 16 questions per request, every request carrying the same state.
+Reply: `{"answers": {"<name>": {"type", "noul", "choice", "probabilities", "confidence"}}}`. Probabilities must lie in [0, 1] and a choice must be one that was offered. For the chosen option, `confidence` is used if `probabilities` lacks it.
+
+- **`recall --judge`** asks per result whether the memory concerns the same subject as the query (`noul`). State: `{"query", "memories": {"m0": ...}}`, each memory cut to 1200 characters. Results whose unrounded score is below `--judge-min` are dropped before the read is recorded. The rest carry `relevance`.
+- **`remember --judge`** asks how the new memory relates to each semantic candidate (`choice`): `duplicate`, `supersedes`, `contradicts`, `related` or `unrelated`. State: `{"new_memory", "existing_memories": {"c0": ...}}`. Each candidate gets `judgment`. Nothing is linked or removed because of it.
+
+The judge fails open: one bad answer discards all judgments, the command prints `warning: judge unavailable, returning unjudged results: <reason>` (or `..., leaving candidates unjudged: <reason>`), and its output is the same as without `--judge`.
 
 ---
 
@@ -1220,8 +1469,11 @@ The following operations are logged to the `oplog` table:
 | Operation | When | Detail field |
 |---|---|---|
 | `remember` | New insight inserted | `<insight content>` |
-| `diff-skip` | DUPLICATE skipped | `duplicate of <existing-id>` |
-| `diff-replace` | Old insight soft-deleted on UPDATE/CONFLICT | `replaced by <new-id>` |
+| `diff-skip` | Byte-identical content skipped | `duplicate of <existing-id>` |
+| `import` | Insight imported | `<insight content>` |
+| `import-skip` | Byte-identical draft insight skipped | `duplicate of <existing-id>` |
+| `prune` | Auto-prune removed an insight | `auto-prune: over capacity (active=<n>, max=<n>, min_age=<d>) trigger=<id>` |
+| `show` | Full insight shown | `full insight` |
 | `recall` | Smart recall completed | `q=<query> hits=<int>` |
 | `recall:basic` | Basic recall completed | `q=<query> hits=<int>` |
 | `search` | Token search completed | `q=<query> hits=<int>` |
@@ -1229,10 +1481,11 @@ The following operations are logged to the `oplog` table:
 | `forget` | Soft-delete via CLI | empty |
 | `gc` | Suggest-mode listing | `threshold=<f> found=<n> total=<n>` |
 | `gc_keep` | `--keep` invocation | `<insight content>` |
+| `gc_compact` | `--compact` invocation | `bytes <before> -> <after>` |
 | `embed` | Single-id embedding | `dim=<n> model=<name>` |
 | `embed:backfill` | `--all` completion | `succeeded=<n> failed=<n> model=<name>` |
 
-Oplog writes are **best-effort**: log failures emit a warning to stderr but do not propagate.
+Oplog writes are **best-effort**: log failures emit a warning to stderr but do not propagate. The exception is `prune` (§7.7.5).
 
 ### 10.2 Trim Policy
 
@@ -1247,6 +1500,10 @@ This keeps at most ~5000 entries (using monotonic AUTOINCREMENT ids — gaps aft
 ### 10.3 `mnemon log` Output
 
 Tabular, see §6.2 `log`.
+
+### 10.4 Recording Reads
+
+`recall`, `search` and `show` increment `access_count` and set `last_accessed_at` for each returned insight and log one operation, all in **one transaction**: both happen or neither does. If another writer holds the lock past one busy timeout (5 s), the command warns `warning: read metadata: <reason>`, skips the recording and still prints its results.
 
 ---
 
@@ -1277,7 +1534,7 @@ Edge colors (by edge_type):
   semantic  #3498db
   causal    #e74c3c
   entity    #2ecc71
-  fallback  #cccccc
+  supersedes, fallback  #cccccc
 ```
 
 ### 11.3 DOT Output
@@ -1348,84 +1605,75 @@ If `-o`/`--output` is `""` or `"-"` → write to stdout. Otherwise write to the 
 
 ## 12. Hook & Setup Behavior
 
-`mnemon setup` integrates with two host environments: **Claude Code** and **OpenClaw**. NanoClaw is integrated via a separate skill in the NanoClaw repo and not driven by `mnemon setup` directly (its skill content is included in the embedded assets but is consumed by the user, not deployed by this binary).
+`mnemon setup` installs a skill, prompts and, where the host supports them, hooks for the agent hosts in §12.2. NanoClaw is integrated via a separate skill in the NanoClaw repo and not driven by `mnemon setup` directly (its skill content is included in the embedded assets but is consumed by the user, not deployed by this binary).
 
 ### 12.1 Asset Corpus (verbatim copy from upstream)
 
-The implementation embeds these files **byte-for-byte** from `setup_assets/` (kept identical to the reference monorepo’s `internal/setup/assets/`):
+The implementation embeds the files under `setup_assets/` **byte-for-byte**. They are identical to the reference monorepo's `internal/memory/setup/assets/`, one directory per host. `setup_assets/assets.go` is the authoritative file list; `tools/gen_embedded_assets.py` and `CMakeLists.txt` repeat it.
 
-```
-assets/
-├── claude/
-│   ├── SKILL.md
-│   ├── guide.md
-│   ├── prime.sh         (chmod 0755)
-│   ├── user_prompt.sh   (chmod 0755)
-│   ├── stop.sh          (chmod 0755)
-│   └── compact.sh       (chmod 0755)
-├── openclaw/
-│   ├── SKILL.md
-│   ├── hooks/mnemon-prime/
-│   │   ├── HOOK.md
-│   │   └── handler.js
-│   └── plugin/
-│       ├── index.js
-│       ├── package.json
-│       └── openclaw.plugin.json
-└── nanoclaw/
-    ├── SKILL.md
-    └── container-skill.md
-```
+Files are written as they are, except that `openclaw.plugin.json` gets the binary's version. Scripts are written with mode 0755.
 
-Implementation freedom: how to embed (Rust `include_bytes!`, C++ resource files / `xxd -i` / `std::embed` per C++26, or a dedicated resource compiler) is up to the implementer. The bytes themselves must be identical.
+### 12.2 Targets
 
-### 12.2 Detection
+`DetectEnvironments(global)` returns a list of environments with `{name, display, version, configDir, detected}`. A host is detected if its executable is on `$PATH` or its user-level directory exists. Version comes from running the executable, best effort.
 
-`DetectEnvironments(global)` returns a list of environments with `{name, display, version, configDir, detected}`:
+| `--target` | Host | Project directory | With `--global` | Hook registration |
+|---|---|---|---|---|
+| `claude-code` | Claude Code | `.claude` | `~/.claude` | `settings.json` |
+| `codex` | Codex | `.codex` | `~/.codex` | `hooks.json` |
+| `cursor` | Cursor | `.cursor` | `~/.cursor` | `hooks.json` |
+| `zcode` | ZCode | `.zcode`, skill only | `~/.zcode` | `cli/config.json`, global only |
+| `minimax-code` | MiniMax Code | `.minimax` | `~/.minimax` | none, skill only |
+| `trae` | Trae | `.trae` | `~/.trae` | `hooks.json` |
+| `qoder` | Qoder | `.qoder` | `~/.qoder` | `settings.json` |
+| `qoderwork` | QoderWork | always `~/.qoderwork` | same | `settings.json` |
+| `codebuddy` | CodeBuddy | `.codebuddy` | `~/.codebuddy` | `settings.json` |
+| `workbuddy` | WorkBuddy | `.workbuddy` | `~/.workbuddy` | `settings.json` |
+| `kimi` | Kimi Code | always `~/.kimi-code` or `$KIMI_CODE_HOME` | same | `config.toml` |
+| `opencode` | OpenCode | `.opencode` | `~/.config/opencode` or `$OPENCODE_CONFIG_DIR` | `opencode.json` and a plugin |
+| `openclaw` | OpenClaw | `.openclaw` | `~/.openclaw` | `openclaw.json` and a plugin |
+| `nanobot` | Nanobot | `.nanobot` | `~/.nanobot/workspace` | none, skill only |
+| `pi` | Pi | `.pi` | `~/.pi/agent` or `$PI_CODING_AGENT_DIR` | an extension |
+| `hermes` | Hermes Agent | always `~/.hermes` | same | `config.yaml` |
+| `alma` | Alma | always `~/.config/alma` | same | `hooks.json` |
 
-- **claude-code**:
-  - `name = "claude-code"`, `display = "Claude Code"`.
-  - Detection: `claude` is on `$PATH`. Version: `claude --version` (best-effort).
-  - `configDir`: `~/.claude` if `--global` else `.claude` (project-local).
-- **openclaw**:
-  - `name = "openclaw"`, `display = "OpenClaw"`.
-  - Detection: presence of either `~/.openclaw/` directory or `openclaw` binary on `$PATH`.
-  - `configDir`: `~/.openclaw` if `--global` else `.openclaw`.
+Exceptions to detection: MiniMax Code also counts with a legacy `~/.mavis` directory or an executable named `minimax` or `mavis`; Alma counts with `/Applications/Alma.app` or its executable, not with its directory.
 
-### 12.3 Install — Claude Code
+### 12.3 Install
 
 Phases:
 
-1. **Skill**: write `<configDir>/skills/mnemon/SKILL.md` (from `assets/claude/SKILL.md`).
-2. **Prompts**: write `~/.mnemon/prompt/guide.md` (from `assets/claude/guide.md`) and `~/.mnemon/prompt/skill.md` (from `assets/claude/SKILL.md`).
-3. **Mandatory hook**: write `<configDir>/hooks/mnemon/prime.sh` (chmod 0755).
-4. **Optional hooks** (interactive multi-select; defaults `Remind=true, Nudge=true, Compact=false`):
-   - `Remind` → `<configDir>/hooks/mnemon/user_prompt.sh`
-   - `Nudge` → `<configDir>/hooks/mnemon/stop.sh`
-   - `Compact` → `<configDir>/hooks/mnemon/compact.sh`
-5. **Register hooks** in `<configDir>/settings.json`. The exact JSON block injected is whatever the upstream `setup.ClaudeRegisterHooks` writes — implementations should reproduce it byte-equivalent. (Per the drop-in contract: read upstream's emitted `settings.json` from a clean install and mirror the JSON shape, key order is not contractual but value content is.)
-6. **Init default store**: run §3.3 migration, ensure `<base>/data/default/` exists with an initialized DB.
-7. Print summary: `Setup complete!`, the installed hook list, the prompt path, hint about `mnemon setup --eject`.
+1. **Skill**: write `<configDir>/skills/mnemon/SKILL.md`.
+2. **Prompts**: write `~/.mnemon/prompt/guide.md` and `skill.md`. Pi has its own copies in `~/.mnemon/prompt/pi/`, because its guide differs. Alma has none.
+3. **Hooks**: write the scripts and register them in the host's configuration, keeping all other entries. Running setup again replaces the mnemon entries instead of adding more.
+4. **Init default store**: run §3.3 migration, ensure `<base>/data/default/` exists with an initialized DB.
+5. Print summary: `Setup complete!`, the installed hook list, the prompt path, hint about `mnemon setup --eject`.
 
-### 12.4 Install — OpenClaw
+| Hook | Default | When it runs | Script |
+|---|---|---|---|
+| prime | always | session start; loads the guide | `prime.sh` |
+| remind | on | each user prompt; suggests a recall | `user_prompt.sh` |
+| nudge | on | end of a turn; suggests remembering | `stop.sh` |
+| compact | off | before context compaction, where the host supports it | `compact.sh` |
 
-Phases:
+Scripts go to `<configDir>/hooks/mnemon/`. A host without an event for a hook does not get that hook; Cursor, for example, has no remind hook. Claude Code project installs register relative paths, the others absolute ones.
 
-1. **Skill**: `<configDir>/skills/mnemon/SKILL.md` from `assets/openclaw/SKILL.md`.
-2. **Prompts**: same as Claude (§12.3 phase 2).
-3. **Internal hook**: `<configDir>/hooks/mnemon-prime/{HOOK.md, handler.js}` from `assets/openclaw/hooks/mnemon-prime/`.
-4. **Plugin**: `<configDir>/extensions/mnemon/{index.js, package.json, openclaw.plugin.json}` from `assets/openclaw/plugin/`. The `openclaw.plugin.json` should have its `version` field rewritten to match the binary's reported version.
-5. **Register plugin** in `<configDir>/openclaw.config.json` (or equivalent — match upstream).
-6. **Init default store**.
-7. Print summary.
+### 12.4 Hosts That Differ
+
+- **OpenClaw**: internal hook `hooks/mnemon-prime/{HOOK.md, handler.js}` and plugin `extensions/mnemon/{index.js, package.json, openclaw.plugin.json}`. `openclaw.json` gets `plugins.entries.mnemon` with `enabled` and the choices for remind, nudge and compact.
+- **OpenCode**: plugin `plugins/mnemon.js`. The absolute path of `guide.md` is added to `instructions` in `opencode.json`, which for a project install sits in the project root.
+- **Pi**: extension `extensions/mnemon.ts`, found by Pi without registration.
+- **Hermes**: scripts `agent-hooks/mnemon/{prime,remind,nudge}.sh` for `on_session_start`, `pre_llm_call` and `post_llm_call`.
+- **Alma**: scripts `mnemon-bridge/{prime.sh, mem}`, registered for `app.ready`.
+- **ZCode**: on Windows, PowerShell versions of the scripts.
 
 ### 12.5 Eject
 
 `--eject` removes everything `setup` installed for the selected environment(s):
 
-- Delete `<configDir>/skills/mnemon/`, `<configDir>/hooks/mnemon/` (or `mnemon-prime` for OpenClaw), `<configDir>/extensions/mnemon/` (OpenClaw).
-- Remove the mnemon hook block from `<configDir>/settings.json` / `openclaw.config.json` without disturbing other entries.
-- Optionally (interactive prompt, default yes) remove the memory-guidance block from `./CLAUDE.md` (Claude Code) or `./AGENTS.md` (OpenClaw). The block is delimited by markdown markers that the install path inserts (match upstream `EjectMemoryBlock`).
+- Delete the skill, hook, plugin and extension files from §12.3 and §12.4, then the directories this leaves empty.
+- Remove the mnemon entries from the host's configuration without disturbing other entries.
+- Optionally (interactive prompt, default yes) remove the memory-guidance block from `./CLAUDE.md` (Claude Code) or `./AGENTS.md` (the other hosts, except Cursor, ZCode, MiniMax Code, Nanobot and Alma). The block is delimited by markdown markers that the install path inserts (match upstream `EjectMemoryBlock`).
 
 `~/.mnemon/` is **not** touched by eject — user data is preserved.
 
@@ -1476,8 +1724,9 @@ Exact glyphs and line-breaking are not contractually pinned (the `e2e_test.sh` d
 
 - Builds the binary and exercises every command.
 - Asserts JSON shapes via `jq`.
-- Tests dedup, intent-aware recall, edge auto-creation, `gc`, `store` management, soft-delete, `viz`, `log`, `status`, `embed --status`.
-- Uses an isolated `.testdata/` directory.
+- Tests dedup, intent-aware recall, edge auto-creation, `gc`, `store` management, soft-delete, `viz`, `log`, `status`, `embed`, `triage`, `import`, `setup` per target, the model features and `web`.
+- Starts `scripts/mock_provider.py`, a loopback stand-in for the model servers, so no real provider is needed.
+- Uses an isolated `.testdata/` directory, including its own `HOME`, so `setup` never touches the real one.
 
 The implementation passes if `bash scripts/e2e_test.sh` exits 0 with `FAIL=0` (optional: `MNEMON_TEST_BINARY=/path/to/mnemon` to skip the default CMake build).
 
@@ -1490,15 +1739,15 @@ The implementer **may** add a language-native test suite, but the e2e harness is
 ### 14.1 Concurrency & Transactions
 
 - One process holds **one** SQLite connection. SQLite is a single-writer engine; multiple connections from one process produce lock contention without parallelism.
-- A `remember` transaction wraps: soft-delete (if replacing), insert insight, write embedding blob, run all edge generators, refresh effective importance, auto-prune. **The Ollama HTTP call must happen *before* `BEGIN`.** Holding a transaction across an external HTTP call risks WAL bloat and lock contention if Ollama is slow.
+- A `remember` transaction wraps: insert insight, write embedding blob, run all edge generators, refresh effective importance, auto-prune. **Model HTTP calls must happen *before* `BEGIN` or after `COMMIT`.** Holding a transaction across one risks WAL bloat and lock contention if the server is slow.
 - The "candidates" computation for the JSON response (semantic + causal) runs *after* `COMMIT` — read-only, cheap to recompute.
-- The embedding cache passed into the edge engine is mutable (the new insight's vector is added before `CreateSemanticEdges`, and any replaced insight's vector is removed). On rollback, discard the cache: it has been mutated to reflect a state that didn't commit.
+- The embedding cache passed into the edge engine is mutable (the new insight's vector is added before `CreateSemanticEdges`). On rollback, discard the cache: it has been mutated to reflect a state that didn't commit.
 
 ### 14.2 N+1 Avoidance
 
 The reference implementation eliminates several N+1 patterns. Match these:
 
-- **Recall** pre-loads all embeddings once into a `HashMap<String, Vec<f64>>` instead of fetching per beam-search hop.
+- **Recall** pre-loads all embeddings once into a `HashMap<String, Vec<f32>>` instead of fetching per beam-search hop.
 - **GC suggest** uses one `SELECT` for all insights (with `last_accessed_at`) and one grouped `SELECT` for edge counts, then computes EI in memory and persists in one transaction.
 - **BFS** pre-loads all active insights and all edges into adjacency-lists.
 - **Keyword search** computes a per-insight token set once, optionally caches it for reuse during reranking.
@@ -1527,7 +1776,7 @@ The reference implementation eliminates several N+1 patterns. Match these:
 - **CLI**: `CLI11` is the closest analog to Cobra (subcommands, flags, defaults, validation). `cxxopts` works for simpler cases. Hidden flags require `->group("")` in CLI11.
 - **JSON**: `nlohmann/json` is the de-facto choice; configure to indent with two spaces + trailing newline for byte-equivalent output.
 - **SQLite**: bundle `sqlite3.c` or use `sqlite_modern_cpp`. RAII the connection and prepared statements.
-- **HTTP**: `cpp-httplib` (header-only, sync) for the Ollama call. Avoid pulling in libcurl unless you need it elsewhere.
+- **HTTP**: `cpp-httplib` (header-only, sync) for the model calls. Avoid pulling in libcurl unless you need it elsewhere.
 - **UUID**: `stduuid` or hand-rolled with `<random>` + careful formatting; verify the output is RFC 4122 v4 lowercase hyphenated.
 - **Embed**: C++23 `#embed` if your toolchain supports it; otherwise CMake `configure_file` + `xxd -i`-style codegen at build time. Some teams use a small Python script to emit a `.cpp` from each asset.
 
@@ -1541,20 +1790,64 @@ A few apparent oddities are intentional and load-bearing:
 - **Best-effort oplog** — failures must not propagate. The user-visible operation should not fail because logging failed.
 - **Best-effort batch EI update in GC** — the returned candidates already have EI computed in memory; rolling back the batch update and warning to stderr is the correct behavior.
 - **`mnemon embed --all` continues past row failures** — never aborts the whole backfill on one row.
-- **HTTP proxy disabled on the Ollama client** — many users have `HTTP_PROXY` set; for `localhost:11434` that is a misroute. The Go client sets `Proxy: nil`; reproduce that.
+- **HTTP proxies ignored for loopback endpoints** — many users have `HTTP_PROXY` set; for `localhost:11434` that is a misroute. Remote endpoints do follow it, because some gateways add credentials at the proxy.
+- **Only byte-identical content is skipped** — a near-duplicate may differ in the one word that matters.
 
 ---
 
 ## 15. Out of Scope / Non-Goals
 
-- New edge types beyond the four pinned in §5.3.
+- New edge types beyond the five pinned in §5.3.
 - New categories beyond §5.2.
 - A stable internal API or library bindings — the contract is the CLI.
 - Replacing SQLite as the storage engine.
-- Authentication, multi-user, or network-exposed daemons. This binary is a local CLI.
+- Authentication, multi-user, or network-exposed daemons. This binary is a local CLI; `mnemon web` listens on loopback only.
+- The other programs in the upstream repository (`mnemon-horizon`, `mnemon-index`, the AML backend, the npm launcher).
 - Re-deriving the embedded asset bytes. They are a fixed corpus copied from upstream.
-- Prompts that depend on a particular host LLM beyond Claude Code / OpenClaw / NanoClaw integration patterns.
+- Integrations with hosts that are not listed in §12.2.
 - Cross-store queries or any feature that would turn this into a multi-tenant system.
+
+---
+
+## 16. Web Workspace (`mnemon web`)
+
+A read-only browser view of the stores: memories, graph, entities and activity.
+
+### 16.1 Server
+
+- Listens on `127.0.0.1:<port>` only. Prints `Mnemon Web: http://127.0.0.1:<port>` and `Read-only workspace · press Ctrl+C to stop` once ready. SIGINT and SIGTERM stop it with exit code 0.
+- Errors: `web uses live read-only access; --readonly selects an immutable CLI snapshot and cannot be used with web`; `--port must be between 0 and 65535`; `listen for web workspace: ...` when the port is taken.
+- Serves the files of `web/dist/`, vendored from upstream and embedded byte for byte. An unknown path without a file extension gets `index.html`, because pages are routed in the browser. Anything else unknown is 404. To refresh the files, copy `web/dist/` from the upstream commit being ported and rebuild; `tools/gen_web_assets.py` embeds whatever is there.
+- Every response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and a Content-Security-Policy that allows only same-origin content. No CORS headers are sent.
+
+**Request guard** (403). `Host` must be `localhost`, `127.0.0.0/8` or `[::1]`, with an optional port. `Sec-Fetch-Site`, if present, must be `same-origin` or `none`. `Origin`, if present, must appear once and equal `http://<Host>`. This keeps web pages from reading memories through DNS rebinding or cross-site requests.
+
+**Methods.** The API accepts `GET`; assets accept `GET` and `HEAD`. Anything else is 405 with an `Allow` header.
+
+Errors are `{"error": "<message>"}`: 400 bad query or cursor, 404 unknown store, memory or endpoint, 409 schema too old, 503 store unavailable or read timed out.
+
+### 16.2 Live Reads
+
+Each request opens the database with `mode=ro` (not immutable), `query_only=1` and a 250 ms busy timeout, reads in one transaction, and is cut off after 5 seconds. It sees every commit made before the request. It never migrates, records reads or creates a store. A store is refused (503) if `data`, the store directory or the database is a symlink, and is then not listed either.
+
+### 16.3 API
+
+| Endpoint | Parameters | Result |
+|---|---|---|
+| `/api/meta` | | `version`, `initial_store`, `categories`, `edge_types` |
+| `/api/stores` | | `stores` |
+| `/api/stores/<s>/overview` | | `total`, `edge_count`, `by_category`, `entities`, `sources`, `tags` (≤ 200 each), `recent` (12) |
+| `/api/stores/<s>/memories` | filters, `limit` (24, ≤ 100), `cursor` | `items`, `total`, `next_cursor`, `truncated` |
+| `/api/stores/<s>/memories/<id>` | | `memory`, `related`, `edges`, `superseded_by`, `replaces`, `truncated` |
+| `/api/stores/<s>/graph` | filters, `limit` (200, ≤ 200), `focus`, `edge_type` | `nodes`, `edges` (≤ 800), `total`, `truncated` |
+| `/api/stores/<s>/entities` | `q`, `limit` (50, ≤ 200), `cursor` | `items` of `{name, count}`, `total`, `next_cursor` |
+| `/api/stores/<s>/activity` | `limit` (50, ≤ 200), `cursor` | `items` of `{id, operation, insight_id, available, created_at}`, `next_cursor` |
+
+Every store result also has `updated_at`. Deleted insights and their edges never appear. Activity omits operation details, which can hold deleted content.
+
+**Filters**: `q` (literal substring), `category`, `entity`, `tag`, `source` (exact), `importance` (minimum), `since` and `until` (`YYYY-MM-DD`, both inclusive), `sort` (`newest`, `updated`, `importance`, `relevance`). `relevance` needs `q`, prefers earlier occurrences, then shorter content, and ranks only the newest 5000 matches. Unknown or repeated parameters are errors.
+
+**Cursors** are opaque and bound to the store and query that produced them. Their encoding differs from the Go binary's. Paging stops at 100,000 rows.
 
 ---
 
@@ -1583,7 +1876,8 @@ For a fresh database receiving `mnemon remember "Chose Qdrant over Milvus" --cat
   "causal_candidates": [],
   "embedded": false,
   "effective_importance": 1.0,
-  "auto_pruned": 0
+  "auto_pruned": 0,
+  "auto_pruned_ids": []
 }
 ```
 
@@ -1591,7 +1885,8 @@ For a fresh database receiving `mnemon remember "Chose Qdrant over Milvus" --cat
 
 ```
 HalfLifeDays                = 30.0
-MaxInsights                 = 1000
+MaxInsights                 = 1000      (MNEMON_MAX_INSIGHTS)
+AutoPruneMinAge             = 24 h      (MNEMON_AUTO_PRUNE_MIN_AGE)
 PruneBatchSize              = 10
 MaxOplogEntries             = 5000
 MaxContentChars             = 8000
@@ -1623,6 +1918,8 @@ RRF_K                       = 60
 λ₂ (semantic)               = 0.4
 vector-search threshold     = 0.1       (drop hits with cos ≤ 0.1)
 
+superseded score factor     = 0.25
+
 rerank weights with embed   = kw 0.30, ent 0.15, sim 0.35, graph 0.20
 rerank weights no embed     = kw 0.45, ent 0.25,           graph 0.30
 
@@ -1635,21 +1932,24 @@ per-intent traversal:
 immune predicate            = importance ≥ 4 OR access_count ≥ 3
 base_weight (importance)    = 5→1.00, 4→0.80, 3→0.50, 2→0.30, else→0.15
 
-dedup negation list (en+zh) = §7.3
+diff cosine threshold       = 0.85
+diff phrase lists (en+zh)   = §7.3
 stopwords (en)              = §7.1.1
 acronym stopwords           = §7.2.2
 tech dictionary             = §7.2.3
 intent edge weights         = §7.5.1
-intent regex sets           = §7.5
+intent cues                 = §7.5
 causal regex                = §7.4.3
 sub-type regex              = §7.4.3 (prevents/enables/causes)
 entity regex (6 patterns)   = §7.2.1
 
 UUID                        = RFC 4122 v4, lowercase hyphenated
 Timestamps                  = RFC 3339 UTC
-Embedding blob              = little-endian f64 sequence
+Embedding blob              = little-endian f32 sequence
 Default Ollama endpoint     = http://localhost:11434
 Default Ollama model        = nomic-embed-text
-Probe timeout               = 2 s
-Embed request timeout       = 30 s overall, 5 s connect
+Probe timeout               = 2 s       (10 s for the embedding fallback)
+Extraction, judge timeout   = 15 s
+Judge questions per request = 16
+Embed request timeout       = 30 s read/write, 5 s connect
 ```
