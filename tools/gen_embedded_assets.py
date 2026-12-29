@@ -22,6 +22,7 @@ ASSET_FILES = [
     "nanobot/SKILL.md",
     "pi/SKILL.md",
     "pi/mnemon.ts",
+    "pi/guide.md",
     "hermes/SKILL.md",
     "hermes/prime.sh",
     "hermes/remind.sh",

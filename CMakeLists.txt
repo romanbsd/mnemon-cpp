@@ -36,6 +36,7 @@ set(ASSET_DEPS
   "${ASSET_ROOT}/nanobot/SKILL.md"
   "${ASSET_ROOT}/pi/SKILL.md"
   "${ASSET_ROOT}/pi/mnemon.ts"
+  "${ASSET_ROOT}/pi/guide.md"
   "${ASSET_ROOT}/hermes/SKILL.md"
   "${ASSET_ROOT}/hermes/prime.sh"
   "${ASSET_ROOT}/hermes/remind.sh"

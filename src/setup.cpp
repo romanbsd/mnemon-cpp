@@ -798,8 +798,27 @@ static Environment detect_nanobot(bool global) {
                                   global ? global_dir.string() : ".nanobot");
 }
 
+// Pi's user-level directory, honoring its PI_CODING_AGENT_DIR override and ~/.
+static fs::path pi_global_dir() {
+  const fs::path home = home_dir();
+  const char* env = std::getenv("PI_CODING_AGENT_DIR");
+  if (!env || !*env) {
+    return home / ".pi" / "agent";
+  }
+  const std::string dir = env;
+  if (dir == "~") {
+    return home;
+  }
+#ifdef _WIN32
+  const bool tilde = dir.starts_with("~/") || dir.starts_with("~\\");
+#else
+  const bool tilde = dir.starts_with("~/");
+#endif
+  return tilde ? home / dir.substr(2) : fs::path(dir);
+}
+
 static Environment detect_pi(bool global) {
-  fs::path global_dir = fs::path(home_dir()) / ".pi" / "agent";
+  fs::path global_dir = pi_global_dir();
   return detect_skill_environment("pi", "Pi", "pi", global_dir, global ? global_dir.string() : ".pi");
 }
 
@@ -817,7 +836,7 @@ static std::vector<Environment> detect_environments(bool global) {
 
 // --- install pieces ---
 
-static fs::path write_prompt_files() {
+static fs::path prompt_base_dir() {
   fs::path prompt_dir;
   const char* data_dir_env = std::getenv("MNEMON_DATA_DIR");
   if (data_dir_env && data_dir_env[0] != '\0') {
@@ -825,14 +844,29 @@ static fs::path write_prompt_files() {
   } else {
     prompt_dir = fs::path(home_dir()) / ".mnemon" / "prompt";
   }
-  fs::create_directories(prompt_dir);
-  write_bytes(prompt_dir / "guide.md", mnemon::embedded::claude_guide_md(), 0644);
-  write_bytes(prompt_dir / "skill.md", mnemon::embedded::claude_SKILL_md(), 0644);
   return prompt_dir;
 }
 
+static fs::path write_prompt_files(const fs::path& prompt_dir, std::string_view guide, std::string_view skill) {
+  fs::create_directories(prompt_dir);
+  write_bytes(prompt_dir / "guide.md", guide, 0644);
+  write_bytes(prompt_dir / "skill.md", skill, 0644);
+  return prompt_dir;
+}
+
+static fs::path write_prompt_files() {
+  return write_prompt_files(prompt_base_dir(), mnemon::embedded::claude_guide_md(), mnemon::embedded::claude_SKILL_md());
+}
+
+// Pi writes memories directly instead of through a sub-agent, so its guide lives
+// apart from the shared one and neither setup overwrites the other.
+static fs::path pi_write_prompt_files() {
+  return write_prompt_files(prompt_base_dir() / "pi", mnemon::embedded::pi_guide_md(), mnemon::embedded::pi_SKILL_md());
+}
+
 template <typename SkillWriter>
-static bool install_skill_and_prompts(int step_count, SkillWriter&& write_skill, std::string& prompt_path) {
+static bool install_skill_and_prompts(int step_count, SkillWriter&& write_skill, std::string& prompt_path,
+                                      fs::path (*write_prompts)() = write_prompt_files) {
   std::cout << "\n[1/" << step_count << "] Skill\n";
   try {
     fs::path path = write_skill();
@@ -844,7 +878,7 @@ static bool install_skill_and_prompts(int step_count, SkillWriter&& write_skill,
 
   std::cout << "\n[2/" << step_count << "] Prompts\n";
   try {
-    fs::path path = write_prompt_files();
+    fs::path path = write_prompts();
     status_ok("Prompts", path.string());
     prompt_path = path.string();
   } catch (const std::exception& e) {
@@ -1538,10 +1572,10 @@ static int pi_eject(const std::string& config_dir) {
 
 static bool install_pi(const Environment& env, bool global, bool setup_yes) {
   std::string config_dir = select_local_or_global_config(
-      env.config_dir, global, setup_yes, ".pi", (fs::path(home_dir()) / ".pi" / "agent").string());
+      env.config_dir, global, setup_yes, ".pi", pi_global_dir().string());
   std::cout << "\nSetting up Pi (" << config_dir << ")...\n";
   std::string prompt_path;
-  if (!install_skill_and_prompts(3, [&] { return pi_write_skill(config_dir); }, prompt_path)) {
+  if (!install_skill_and_prompts(3, [&] { return pi_write_skill(config_dir); }, prompt_path, pi_write_prompt_files)) {
     return false;
   }
   std::cout << "\n[3/3] Extension\n";
