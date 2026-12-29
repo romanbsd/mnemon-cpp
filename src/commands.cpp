@@ -16,6 +16,7 @@
 #include "recall.hpp"
 #include "setup.hpp"
 #include "time_util.hpp"
+#include "triage.hpp"
 #include "utf8.hpp"
 #include "uuid.hpp"
 #include "vector_math.hpp"
@@ -926,6 +927,38 @@ int run_mnemon(int argc, char** argv) {
     o["weight"] = l_weight;
     o["metadata"] = metadata;
     print_json(o);
+  });
+
+  // --- triage ---
+  auto* triage = app.add_subcommand("triage", "Suggest which recalled insights to include from labeled examples");
+  std::vector<std::string> tri_ids;
+  mnemon::search_engine::TriageOptions tri_opts;
+  triage->add_option("id", tri_ids, "candidate insight IDs")->required()->expected(-1);
+  triage->add_option("--used", tri_opts.used, "ID of a useful example (repeatable)")->allow_extra_args(false);
+  triage->add_option("--skipped", tri_opts.skipped, "ID of a rejected example (repeatable)")->allow_extra_args(false);
+  triage->add_option("--min-similarity", tri_opts.min_similarity,
+                     "minimum cosine similarity to the winning example (default 0.85)");
+  triage->add_option("--min-margin", tri_opts.min_margin,
+                     "minimum gap between the two similarities (default 0.05; ties always abstain)");
+  triage->callback([&] {
+    mnemon::search_engine::validate_triage(tri_ids, tri_opts);
+    auto db = open_db();
+    nlohmann::json rows = nlohmann::json::array();
+    const auto match_json = [](const mnemon::search_engine::TriageMatch& m) {
+      return nlohmann::json{{"id", m.id}, {"similarity", m.similarity}};
+    };
+    for (const auto& r : mnemon::search_engine::triage(*db, tri_ids, tri_opts)) {
+      nlohmann::json row{{"id", r.id}, {"decision", r.decision}};
+      if (!r.reason.empty()) {
+        row["reason"] = r.reason;
+      }
+      if (r.used) {
+        row["used"] = match_json(*r.used);
+        row["skipped"] = match_json(*r.skipped);
+      }
+      rows.push_back(std::move(row));
+    }
+    print_json_compact({{"results", std::move(rows)}});
   });
 
   // --- related ---

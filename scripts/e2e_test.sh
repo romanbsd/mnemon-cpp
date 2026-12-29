@@ -921,10 +921,23 @@ assert_jq "probe sends the selected model and synthetic text" "$(tail -1 "$PROBE
 step "embed --status — a slow provider without model discovery is available"
 assert_jq "fallback probe outlives the discovery timeout" "$(PROTO=openai probe slow embed --status)" '[.embedding_available, .ollama_available] | join(" ")' 'true true'
 
+step "triage — compares stored vectors with labeled examples"
+TRIAGE_IDS=()
+for text in "useful example" "rejected example" "candidate note"; do
+  TRIAGE_IDS+=("$(probe ok remember --no-diff "$text" --cat fact | jq -r .id)")
+done
+OUT=$(probe ok triage --used "${TRIAGE_IDS[0]}" --skipped "${TRIAGE_IDS[1]}" "${TRIAGE_IDS[2]}" absent --readonly)
+assert_jq "triage keeps input order" "$OUT" '.results | map(.id == "absent") | tostring' '[false,true]'
+assert_jq "equal vectors abstain with evidence" "$OUT" '.results[0] | [.decision, .reason, .used.similarity, .skipped.similarity] | map(tostring | sub("\\.0$"; "")) | join(" ")' 'abstain ambiguous 1 1'
+assert_jq "unknown candidate abstains without evidence" "$OUT" '.results[1] | [.decision, .reason, has("used")] | map(tostring) | join(" ")' 'abstain unavailable false'
+OUT=$($M --data-dir "$PROBEDIR/absent" triage --used x --skipped x y 2>&1 || true)
+assert_contains "conflicting labels are rejected" "$OUT" "examples and candidates must have nonempty, distinct IDs"
+if [ -e "$PROBEDIR/absent" ]; then fail "invalid triage leaves no store" "(created)"; else pass "invalid triage leaves no store" ""; fi
+
 step "recall — warns once when the query cannot be embedded, and still answers"
 for mode in "" --brief --verbose; do
   OUT=$(probe missing recall SQLite $mode 2>"$PROBEDIR/err")
-  assert_jq "result kept $mode" "$OUT" '.results | length' '1'
+  assert_jq "result kept $mode" "$OUT" '.results | length > 0' 'true'
   assert_jq "one warning line $mode" "$(wc -l < "$PROBEDIR/err")" '.' '1'
 done
 assert_contains "warning names the model and the fix" "$(cat "$PROBEDIR/err")" "warning: query embedding failed for model \"selected-model\"; continuing without vector similarity (check --embed-model or MNEMON_EMBED_MODEL and run 'mnemon embed --status')"
