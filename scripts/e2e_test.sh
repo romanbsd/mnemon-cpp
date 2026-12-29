@@ -426,6 +426,12 @@ OUT=$($M --data-dir "$TESTDIR2" remember --no-diff "Config lives at ./cmd/root.g
 echo -e "    ${DIM}entities: $(echo "$OUT" | jq -c '.entities')${RESET}"
 assert_contains "file path extracted" "$OUT" './cmd/root.go'
 
+step "Entity extraction — numbers, abbreviations and emphasis are not entities"
+OUT=$($M --data-dir "$TESTDIR2" remember --no-diff "Scores 0.52 and 127.0.0.1, e.g. the J.Y. case on p.4, live in cmd/main.go, llama.cpp and example.org" --cat fact)
+assert_jq "only real paths and names" "$OUT" '.entities | sort | join(" ")' 'cmd/main.go example.org llama.cpp'
+OUT=$($M --data-dir "$TESTDIR2" remember --no-diff "NEVER skip the API check; ONLY use HTTP. Status: OK, FIXED" --cat fact)
+assert_jq "only real acronyms" "$OUT" '.entities | sort | join(" ")' 'API HTTP'
+
 step "Entity extraction — Chinese book titles"
 OUT=$($M --data-dir "$TESTDIR2" remember --no-diff "推荐阅读《深入理解计算机系统》这本书" --cat fact)
 echo -e "    ${DIM}entities: $(echo "$OUT" | jq -c '.entities')${RESET}"

@@ -28,7 +28,15 @@ static const std::unordered_set<std::string> kAcronymStop = {
     "IN", "ON", "AT", "TO", "BY", "OR", "AN", "IF", "IS", "IT", "OF", "AS", "DO", "NO", "SO", "UP", "WE", "HE", "MY",
     "BE", "GO", "THE", "AND", "FOR", "ARE", "BUT", "NOT", "YOU", "ALL", "CAN", "HER", "WAS", "ONE", "OUR", "OUT",
     "HAS", "HAD", "HOW", "MAN", "NEW", "NOW", "OLD", "SEE", "WAY", "MAY", "SAY", "SHE", "TWO", "USE", "BOY", "DID",
-    "GET", "HIM", "HIS", "LET", "PUT", "TOP", "TOO", "ANY"};
+    "GET", "HIM", "HIS", "LET", "PUT", "TOP", "TOO", "ANY",
+    // Ordinary words written in capitals for emphasis or as labels. Words that
+    // double as technical names (HEAD, POST, PATH, HOME, REST) are left out.
+    "OK", "YES", "TRUE", "FALSE", "ONLY", "BOTH", "NEVER", "ALWAYS", "MUST", "STILL", "SAME", "ALSO", "EVERY",
+    "OTHER", "OWN", "REAL", "WORTH", "HARD", "FULL", "EMPTY", "ZERO", "KEEP", "SKIP", "LEFT", "WITH", "FROM", "THAT",
+    "THIS", "THAN", "WHAT", "WHY", "DOES", "CANNOT", "NEEDS", "BEFORE", "AFTER", "FIRST", "SECOND", "THIRD", "FINAL",
+    "THREE", "FOUR", "FIVE", "HIGH", "PASS", "FAIL", "FAILED", "FIX", "FIXED", "DONE", "WRONG", "STALE", "ARMED",
+    "OPEN", "CLOSED", "FOUND", "SENT", "SAFE", "CLEAN", "VERIFY", "CHECK", "REVIEW", "DRAFT", "PROOF", "NOTE",
+    "NOTES", "LESSON", "RULE", "FACT", "FACTS", "DEFECT", "CAUSE", "GOTCHA", "TRAP", "BUG", "ISSUE", "ERROR"};
 
 static std::vector<std::string> split_words(std::string_view text) {
   std::vector<std::string> w;
@@ -79,6 +87,23 @@ static void extract_cn_bracket_titles(std::string_view text, const auto& add) {
   }
 }
 
+// The path pattern also matches numbers, versions and addresses (0.52,
+// 127.0.0.1) and dotted single letters (e.g, p.4). A path or domain has a letter
+// and a segment longer than one character.
+static bool looks_like_path(std::string_view s) {
+  if (std::ranges::none_of(s, [](unsigned char c) { return std::isalpha(c) != 0; })) {
+    return false;
+  }
+  for (size_t start = 0; start <= s.size();) {
+    const size_t dot = std::min(s.find('.', start), s.size());
+    if (dot - start > 1) {
+      return true;
+    }
+    start = dot + 1;
+  }
+  return false;
+}
+
 std::vector<std::string> extract_entities(std::string_view text_sv) {
   std::string text(text_sv);
   std::unordered_set<std::string> seen;
@@ -102,7 +127,10 @@ std::vector<std::string> extract_entities(std::string_view text_sv) {
 
   auto add_matches = [&](const std::regex& pattern, size_t capture) {
     for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern); it != std::sregex_iterator(); ++it) {
-      add((*it)[capture].str());
+      const std::string entity = (*it)[capture].str();
+      if (&pattern != &re_path || looks_like_path(entity)) {
+        add(entity);
+      }
     }
   };
   add_matches(re_camel, 1);
