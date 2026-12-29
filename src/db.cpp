@@ -699,10 +699,12 @@ std::vector<Insight> Database::query_insights(const QueryFilter& f) {
 }
 
 void Database::soft_delete_insight(const std::string& id) {
-  update_active_insight(db_, "UPDATE insights SET deleted_at = ?, updated_at = ? "
-                             "WHERE id = ? AND deleted_at IS NULL",
-                        id);
-  delete_edges_by_node(id);
+  in_transaction([&] {
+    update_active_insight(db_, "UPDATE insights SET deleted_at = ?, updated_at = ? "
+                               "WHERE id = ? AND deleted_at IS NULL",
+                          id);
+    delete_edges_by_node(id);
+  });
 }
 
 void Database::update_entities(const std::string& id, const std::vector<std::string>& entities) {
