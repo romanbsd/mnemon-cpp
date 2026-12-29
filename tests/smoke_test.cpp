@@ -216,3 +216,24 @@ TEST_CASE("cosine_similarity_many matches single cosine behavior") {
   REQUIRE(sims[2] == Catch::Approx(0.0f));
   REQUIRE(sims[3] == Catch::Approx(0.0f));
 }
+
+// --- negated re-statement (upstream 4c31eb89) ---
+
+static DiffSuggestion suggest(const char* existing, const char* incoming) {
+  Insight base;
+  base.id = "prev";
+  base.content = existing;
+  return diff_insights({base}, incoming, DiffOptions{}).suggestion;
+}
+
+TEST_CASE("diff: a negated re-statement is a conflict, not a duplicate") {
+  // "not"/"no" are stopwords, so these pairs tokenize identically.
+  CHECK(suggest("Friday production deploys are allowed", "Friday production deploys are not allowed") ==
+        DiffSuggestion::Conflict);
+  CHECK(suggest("Friday production deploys are NOT allowed", "Friday production deploys are allowed") ==
+        DiffSuggestion::Conflict);
+  CHECK(suggest("Friday production deploys are not allowed", "Friday production deploys are not allowed") ==
+        DiffSuggestion::Duplicate);
+  CHECK(suggest("Friday production deploys are allowed", "Friday production deploys are allowed") ==
+        DiffSuggestion::Duplicate);
+}
