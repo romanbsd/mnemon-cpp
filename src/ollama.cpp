@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -55,6 +56,61 @@ static EndpointParts split_endpoint(std::string ep) {
 
 static std::string api_path(const EndpointParts& p, const std::string& suffix) {
   return p.path_prefix + suffix;
+}
+
+static std::string env_either(const char* upper, const char* lower) {
+  for (const char* name : {upper, lower}) {
+    if (const char* v = std::getenv(name); v && *v) {
+      return v;
+    }
+  }
+  return "";
+}
+
+// Remote endpoints follow HTTPS_PROXY/HTTP_PROXY/NO_PROXY, since credential
+// gateways inject auth at the proxy. Loopback servers never use a proxy.
+// ponytail: plain-HTTP proxies only (cpp-httplib has no TLS-to-proxy or SOCKS).
+static void apply_proxy_env(httplib::Client& cli, const std::string& host_with_scheme) {
+  const size_t sep = host_with_scheme.find("://");
+  std::string host = host_with_scheme.substr(sep + 3);
+  if (const size_t at = host.rfind('@'); at != std::string::npos) {
+    host.erase(0, at + 1);
+  }
+  host = host.front() == '[' ? host.substr(1, host.find(']') - 1) : host.substr(0, host.find(':'));
+  if (host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0) {
+    return;
+  }
+  std::string proxy = host_with_scheme.compare(0, sep, "https") == 0 ? env_either("HTTPS_PROXY", "https_proxy")
+                                                                     : env_either("HTTP_PROXY", "http_proxy");
+  if (proxy.empty()) {
+    return;
+  }
+  if (const size_t s = proxy.find("://"); s != std::string::npos) {
+    proxy.erase(0, s + 3);
+  }
+  proxy = proxy.substr(0, proxy.find('/'));
+  if (const size_t at = proxy.rfind('@'); at != std::string::npos) {
+    const std::string cred = proxy.substr(0, at);
+    const size_t colon = cred.find(':');
+    cli.set_proxy_basic_auth(httplib::decode_uri_component(cred.substr(0, colon)),
+                             colon == std::string::npos ? "" : httplib::decode_uri_component(cred.substr(colon + 1)));
+    proxy.erase(0, at + 1);
+  }
+  int port = 80;
+  if (const size_t colon = proxy.rfind(':'); colon != std::string::npos && proxy.back() != ']') {
+    const char* end = proxy.data() + proxy.size();
+    if (std::from_chars(proxy.data() + colon + 1, end, port).ptr != end) {
+      throw std::runtime_error("invalid proxy port in HTTP_PROXY/HTTPS_PROXY");
+    }
+    proxy.erase(colon);
+  }
+  std::vector<std::string> bypass;
+  std::istringstream list(env_either("NO_PROXY", "no_proxy"));
+  for (std::string entry; std::getline(list, entry, ',');) {
+    bypass.push_back(entry);
+  }
+  cli.set_no_proxy(bypass);
+  cli.set_proxy(proxy, port);
 }
 
 static void configure_client(httplib::Client& cli) {
@@ -251,6 +307,7 @@ static std::vector<float> request_embedding(const OllamaClient& c, const std::st
   }
 #endif
   httplib::Client cli(parts.host_with_scheme);
+  apply_proxy_env(cli, parts.host_with_scheme);
   configure(cli);
   const std::string suffix = c.embedding_path();
   const std::string path = api_path(parts, suffix);
@@ -270,6 +327,7 @@ bool OllamaClient::available() const {
   }
 #endif
   httplib::Client cli(parts.host_with_scheme);
+  apply_proxy_env(cli, parts.host_with_scheme);
   configure_client(cli);
   const std::string suffix = availability_path();
   const std::string path = api_path(parts, suffix);

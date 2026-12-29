@@ -6,9 +6,11 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -225,4 +227,50 @@ TEST_CASE("OpenAI availability does not hide auth, quota or server errors behind
   EmbedServer ok(200, 500);
   CHECK(ok.client().available());
   CHECK(ok.embed_calls == 0);
+}
+
+TEST_CASE("remote embedding endpoints honor proxy env while loopback bypasses it") {
+  std::vector<std::unique_ptr<ScopedEnvironment>> saved;
+  for (const char* name : {"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"}) {
+    saved.push_back(std::make_unique<ScopedEnvironment>(name));
+    unsetenv(name);
+  }
+  httplib::Server proxy;
+  std::atomic<int> proxied{0};
+  std::string auth;
+  proxy.set_pre_routing_handler([&](const httplib::Request& req, httplib::Response& res) {
+    ++proxied;
+    auth = req.get_header_value("Proxy-Authorization");
+    res.status = 200;
+    return httplib::Server::HandlerResponse::Handled;
+  });
+  const int port = proxy.bind_to_any_port("127.0.0.1");
+  std::thread thread([&] { proxy.listen_after_bind(); });
+  proxy.wait_until_ready();
+
+  mnemon::OllamaClient remote;
+  remote.api = mnemon::EmbedApi::OpenAI;
+  remote.endpoint = "http://embed.invalid/v1";
+  CHECK_FALSE(remote.available());
+
+  setenv("HTTP_PROXY", ("http://us%40er:pw@127.0.0.1:" + std::to_string(port)).c_str(), 1);
+  CHECK(remote.available());
+  CHECK(proxied == 1);
+  CHECK(auth == "Basic dXNAZXI6cHc="); // us@er:pw
+
+  setenv("NO_PROXY", "other.example, embed.invalid", 1);
+  CHECK_FALSE(remote.available());
+  CHECK(proxied == 1);
+  unsetenv("NO_PROXY");
+
+  EmbedServer local(200, 200);
+  for (const char* host : {"127.0.0.1", "localhost"}) {
+    auto client = local.client();
+    client.endpoint = "http://" + std::string(host) + ":" + std::to_string(local.port) + "/v1";
+    CHECK(client.available());
+  }
+  CHECK(proxied == 1);
+
+  proxy.stop();
+  thread.join();
 }
