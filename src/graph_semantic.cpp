@@ -28,6 +28,12 @@ EmbedCache build_embed_cache(Database& db) {
   return c;
 }
 
+// The cache is a hash map, so the ID decides which of several equally similar
+// insights fit under a limit.
+template <typename Scored> static bool more_similar(const Scored& a, const Scored& b) {
+  return a.sim != b.sim ? a.sim > b.sim : a.id < b.id;
+}
+
 int create_semantic_edges(Database& db, Insight& insight, EmbedCache* cache) {
   EmbedCache owned;
   if (!cache) {
@@ -62,7 +68,7 @@ int create_semantic_edges(Database& db, Insight& insight, EmbedCache* cache) {
       candidates.push_back({ids[i], cos_sim});
     }
   }
-  std::sort(candidates.begin(), candidates.end(), [](const Sc& a, const Sc& b) { return a.sim > b.sim; });
+  std::sort(candidates.begin(), candidates.end(), more_similar<Sc>);
   if (static_cast<int>(candidates.size()) > kMaxAutoSemanticEdges) {
     candidates.resize(static_cast<size_t>(kMaxAutoSemanticEdges));
   }
@@ -127,7 +133,7 @@ static std::vector<SemanticCandidate> find_by_embedding(Database& db, const Insi
   if (hits.empty()) {
     return {};
   }
-  std::sort(hits.begin(), hits.end(), [](const Sc& a, const Sc& b) { return a.sim > b.sim; });
+  std::sort(hits.begin(), hits.end(), more_similar<Sc>);
   if (static_cast<int>(hits.size()) > kMaxSemanticCandidates) {
     hits.resize(static_cast<size_t>(kMaxSemanticCandidates));
   }
