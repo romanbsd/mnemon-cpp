@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=5c38538930b0de4ba9b080f2b3ada4d406c7fb04
-last_sha_subject=feat(memory): add an opt-in entity extraction model
-last_sha_date=2026-12-23T07:29:04+07:00
+last_sha=b0fe4f0847b8f22c8999e992bc9bc5b2144239f3
+last_sha_subject=feat(memory): add --judge to recall and remember
+last_sha_date=2026-12-23T07:29:05+07:00

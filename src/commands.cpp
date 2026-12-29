@@ -10,6 +10,7 @@
 #include "graph_extract.hpp"
 #include "graph_semantic.hpp"
 #include "intent.hpp"
+#include "judge.hpp"
 #include "keyword.hpp"
 #include "model_json.hpp"
 #include "ollama.hpp"
@@ -328,6 +329,9 @@ static nlohmann::json recall_result_json(const mnemon::search_engine::RecallResu
   if (r.superseded) {
     j["superseded"] = true;
   }
+  if (r.relevance) {
+    j["relevance"] = *r.relevance;
+  }
   return j;
 }
 
@@ -419,7 +423,88 @@ static nlohmann::json compact_recall_result_json(const mnemon::search_engine::Re
   if (r.superseded) {
     j["superseded"] = true;
   }
+  if (r.relevance) {
+    j["relevance"] = *r.relevance;
+  }
   return j;
+}
+
+// Keeps one judged memory small enough for a local server's request limit.
+static constexpr size_t kJudgeContentChars = 1200;
+
+// The judge never fails a command.
+static void warn_judge(const std::string& message) {
+  std::cerr << "warning: " << flatten_whitespace(message) << "\n";
+}
+
+// Scores every result against the query and drops those below min. Leaves resp
+// untouched when the judge is missing or fails.
+static void judge_recall(const std::string& query, double min, mnemon::search_engine::RecallResponse& resp) {
+  const auto judge = mnemon::JudgeClient::from_env();
+  if (!judge) {
+    warn_judge("--judge ignored: MNEMON_JUDGE_MODEL is not set");
+    return;
+  }
+  if (resp.results.empty()) {
+    return;
+  }
+  nlohmann::json memories;
+  std::vector<mnemon::JudgeClient::Question> questions;
+  for (size_t i = 0; i < resp.results.size(); ++i) {
+    const std::string name = "m" + std::to_string(i);
+    memories[name] = utf8_prefix(resp.results[i].insight.content, kJudgeContentChars);
+    questions.push_back({name, "Is memory `" + name + "` about the same subject as `query`, so it could help answer it?"});
+  }
+  std::vector<double> scores;
+  try {
+    scores = judge->yes_no({{"query", query}, {"memories", memories}}, questions);
+  } catch (const std::exception& e) {
+    warn_judge(std::string("judge unavailable, returning unjudged results: ") + e.what());
+    return;
+  }
+  std::vector<mnemon::search_engine::RecallResult> kept;
+  for (size_t i = 0; i < scores.size(); ++i) {
+    if (scores[i] >= min) {
+      kept.push_back(std::move(resp.results[i]));
+      kept.back().relevance = round_score(scores[i]);
+    }
+  }
+  resp.results = std::move(kept);
+}
+
+// How the new memory relates to each candidate, auto-linked ones included: a
+// near-identical one is the likeliest duplicate. Empty when nothing was judged.
+static std::vector<mnemon::JudgeClient::Choice>
+judge_candidates(const std::string& content, const std::vector<mnemon::graph_eng::SemanticCandidate>& candidates) {
+  static const std::map<std::string, std::string> kRelations = {
+      {"duplicate", "the new memory says the same thing as the existing one"},
+      {"supersedes", "the new memory updates or replaces the existing one"},
+      {"contradicts", "the new memory conflicts with the existing one without clearly replacing it"},
+      {"related", "same subject, different facts"},
+      {"unrelated", "different subjects"},
+  };
+  const auto judge = mnemon::JudgeClient::from_env();
+  if (!judge) {
+    warn_judge("--judge ignored: MNEMON_JUDGE_MODEL is not set");
+    return {};
+  }
+  if (candidates.empty()) {
+    return {};
+  }
+  nlohmann::json existing;
+  std::vector<mnemon::JudgeClient::Question> questions;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const std::string name = "c" + std::to_string(i);
+    existing[name] = utf8_prefix(candidates[i].content, kJudgeContentChars);
+    questions.push_back({name, "How does `new_memory` relate to existing memory `" + name + "`?"});
+  }
+  try {
+    return judge->choose({{"new_memory", utf8_prefix(content, kJudgeContentChars)}, {"existing_memories", existing}},
+                         questions, kRelations);
+  } catch (const std::exception& e) {
+    warn_judge(std::string("judge unavailable, leaving candidates unjudged: ") + e.what());
+    return {};
+  }
 }
 
 int run_mnemon(int argc, char** argv) {
@@ -457,6 +542,9 @@ int run_mnemon(int argc, char** argv) {
   remember->add_option("--entities", rem_entities, "comma-separated entities");
   remember->add_option("--entity-mode", rem_entity_mode, "entity extraction mode: merge, provided, auto");
   remember->add_flag("--no-diff", rem_no_diff);
+  bool rem_judge = false;
+  remember->add_flag("--judge", rem_judge,
+                     "classify semantic candidates with the decision-model judge (env: MNEMON_JUDGE_MODEL)");
   remember->callback([&] {
     require_writable_mode("remember");
     std::string rem_content;
@@ -610,6 +698,10 @@ int run_mnemon(int argc, char** argv) {
                           {"entity", estats.entity},
                           {"causal", estats.causal},
                           {"semantic", estats.semantic}};
+    std::vector<mnemon::JudgeClient::Choice> judgments;
+    if (rem_judge) {
+      judgments = judge_candidates(insight.content, sem);
+    }
     nlohmann::json sj = nlohmann::json::array();
     for (const auto& s : sem) {
       sj.push_back({{"id", s.id},
@@ -617,6 +709,10 @@ int run_mnemon(int argc, char** argv) {
                     {"category", s.category},
                     {"similarity", s.similarity},
                     {"auto_linked", s.auto_linked}});
+      if (!judgments.empty()) {
+        const auto& j = judgments[sj.size() - 1];
+        sj.back()["judgment"] = {{"relation", j.choice}, {"probability", round_score(j.probability)}};
+      }
     }
     o["semantic_candidates"] = sj;
     nlohmann::json cj = nlohmann::json::array();
@@ -661,11 +757,22 @@ int run_mnemon(int argc, char** argv) {
   recall->add_flag("--brief", rec_brief,
                    "output short excerpts for discovery; use 'mnemon show <id>' for full content");
   recall->add_option("--excerpt-chars", rec_excerpt, "maximum characters per --brief excerpt");
+  bool rec_judge = false;
+  double rec_judge_min = 0.5;
+  recall->add_flag("--judge", rec_judge,
+                   "score results with the decision-model judge and drop irrelevant ones (env: MNEMON_JUDGE_MODEL)");
+  recall->add_option("--judge-min", rec_judge_min,
+                     "minimum judge relevance (0-1) a result needs to be kept with --judge (default 0.5)");
   recall->callback([&] {
     require_positive_limit("--limit", rec_limit);
     validate_brief_excerpt_chars(rec_brief, rec_excerpt);
     if (rec_brief && rec_verbose) {
       throw CLI::ValidationError("--brief and --verbose cannot be used together");
+    }
+    if (rec_judge && !(rec_judge_min >= 0 && rec_judge_min <= 1)) {
+      std::ostringstream message;
+      message << "--judge-min must be between 0 and 1, got " << rec_judge_min;
+      throw CLI::ValidationError(message.str());
     }
     std::string rec_query;
     for (size_t i = 0; i < rec_parts.size(); ++i) {
@@ -676,6 +783,9 @@ int run_mnemon(int argc, char** argv) {
     }
     auto db = open_db();
     if (rec_basic) {
+      if (rec_judge) {
+        warn_judge("--judge is ignored with --basic");
+      }
       mnemon::QueryFilter qf;
       qf.keyword = rec_query;
       qf.category = rec_cat;
@@ -737,6 +847,9 @@ int run_mnemon(int argc, char** argv) {
     auto resp =
         mnemon::search_engine::intent_aware_recall(*db, rec_query, qvec, qents, rec_limit, ov,
                                                    {.category = rec_cat, .source = rec_source});
+    if (rec_judge) {
+      judge_recall(rec_query, rec_judge_min, resp);
+    }
     std::vector<std::string> ids;
     for (const auto& r : resp.results) {
       ids.push_back(r.insight.id);
@@ -773,6 +886,9 @@ int run_mnemon(int argc, char** argv) {
         item["confidence"] = confidence_label(score);
         if (r.superseded) {
           item["superseded"] = true;
+        }
+        if (r.relevance) {
+          item["relevance"] = *r.relevance;
         }
         brief.push_back(item);
       }

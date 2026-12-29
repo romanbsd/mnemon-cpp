@@ -1112,6 +1112,50 @@ assert_contains "model without endpoint" "$OUT" "warning: entity extraction disa
 stop_mock
 
 # ══════════════════════════════════════════════════════════════════════
+banner "Opt-in decision-model judge (--judge)"
+# ══════════════════════════════════════════════════════════════════════
+
+JUDGEDIR="$TESTDATA/judge"
+start_mock "$JUDGEDIR"
+judge() { MNEMON_JUDGE_MODEL=sys1 MNEMON_JUDGE_ENDPOINT="$MOCK/$1" $M --data-dir "$JUDGEDIR" "${@:2}" 2>"$JUDGEDIR/err"; }
+$M --data-dir "$JUDGEDIR" remember --no-diff "The harbour ferry leaves at nine" --cat fact > /dev/null
+for i in $(seq 17); do $M --data-dir "$JUDGEDIR" remember --no-diff "Harbour crane number $i" --cat fact > /dev/null; done
+accesses() { $M --data-dir "$JUDGEDIR" --readonly search "Harbour crane number 3" --limit 1 | jq -r '.[0].id' | xargs $M --data-dir "$JUDGEDIR" --readonly show | jq .access_count; }
+
+step "recall --judge — drops irrelevant results"
+OUT=$(judge judge recall harbour --limit 18 --judge)
+assert_jq "only the relevant memory stays" "$OUT" '.results | map(.relevance | tostring) | join(",")' '0.912'
+assert_jq "18 questions in two requests" "$(jq -s -c '[.[].body.questions | length]' "$JUDGEDIR/requests")" '. | tostring' '[16,2]'
+assert_jq "standard path and model" "$(tail -1 "$JUDGEDIR/requests")" '.path + " " + .body.model' '/judge/v1/systemone sys1'
+assert_jq "dropped results are not counted as read" "$(accesses)" '.' '0'
+OUT=$(judge judge/v1 recall harbour --limit 18 --judge --brief)
+assert_jq "--brief shows relevance, /v1 is not doubled" "$OUT" '.results[0].relevance' '0.912'
+OUT=$(judge judge recall harbour --limit 18 --judge --judge-min 0.4996 --verbose)
+assert_jq "the minimum applies to raw scores" "$OUT" '.results | length' '18'
+assert_jq "recall without --judge has no relevance" "$(judge judge recall harbour)" '.results | any(has("relevance"))' 'false'
+
+step "recall --judge — fails open"
+OUT=$(judge judge-bad recall harbour --limit 18 --judge)
+assert_jq "all results kept" "$OUT" '[(.results | length), (.results | any(has("relevance")))] | map(tostring) | join(" ")' '18 false'
+assert_contains "one-line warning" "$(cat "$JUDGEDIR/err")" "warning: judge unavailable, returning unjudged results: question \"m0\": missing or out-of-range noul value"
+judge missing recall harbour --judge > /dev/null
+assert_jq "provider text stays out" "$(jq -Rs . < "$JUDGEDIR/err")" '.' 'warning: judge unavailable, returning unjudged results: judge server returned status 404'
+$M --data-dir "$JUDGEDIR" recall harbour --judge 2>"$JUDGEDIR/err" > /dev/null
+assert_contains "no model set" "$(cat "$JUDGEDIR/err")" "warning: --judge ignored: MNEMON_JUDGE_MODEL is not set"
+judge judge recall harbour --judge --basic > /dev/null
+assert_contains "--basic" "$(cat "$JUDGEDIR/err")" "warning: --judge is ignored with --basic"
+OUT=$($M --data-dir "$JUDGEDIR" recall harbour --judge --judge-min 1.5 2>&1 || true)
+assert_contains "minimum out of range" "$OUT" "judge-min must be between 0 and 1, got 1.5"
+
+step "remember --judge — classifies semantic candidates"
+OUT=$(judge judge remember --no-diff "The harbour ferry leaves at ten" --cat fact --judge)
+assert_jq "relation and probability" "$OUT" '.semantic_candidates[0].judgment | .relation + " " + (.probability | tostring)' 'supersedes 0.877'
+OUT=$(judge judge-bad remember --no-diff "The harbour ferry leaves at noon" --cat fact --judge)
+assert_jq "bad answer leaves candidates as they were" "$OUT" '.semantic_candidates | length > 0 and all(has("judgment") | not)' 'true'
+assert_not_contains "answer text stays out" "$(cat "$JUDGEDIR/err")" "private-provider-echo"
+stop_mock
+
+# ══════════════════════════════════════════════════════════════════════
 banner "Milestone 10: Auto-Prune Lifecycle"
 # ══════════════════════════════════════════════════════════════════════
 

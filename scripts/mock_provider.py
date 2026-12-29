@@ -23,6 +23,20 @@ REPLIES = {
 }
 
 
+def judge(request, mode):
+    """Rates memories that mention a ferry as relevant; calls every candidate superseded."""
+    answers = {}
+    for name, question in request["questions"].items():
+        if question["type"] == "choice":
+            answers[name] = {"type": "choice", "choice": "supersedes", "probabilities": {"supersedes": 0.87654}}
+        else:
+            relevant = "ferry" in request["state"]["memories"][name]
+            answers[name] = {"type": "noul", "noul": 0.91234 if relevant else 0.4996}
+        if mode == "judge-bad":
+            answers[name] = {"type": question["type"], "noul": 1.5, "choice": "private-provider-echo"}
+    return {"answers": answers}
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -50,6 +64,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             names = ["Jane Rivera", "Acme Foundation", "Invented Inc"]
             answer = {"answers": {"entities": {"type": "list", "value": names}}}
             self.reply(200, {"success": True, "result": answer})
+            return
+        if mode.startswith("judge"):
+            self.reply(200, judge(body, mode))
             return
         self.reply(*REPLIES[mode])
 
