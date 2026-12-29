@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=b0fe4f0847b8f22c8999e992bc9bc5b2144239f3
-last_sha_subject=feat(memory): add --judge to recall and remember
-last_sha_date=2026-12-23T07:29:05+07:00
+last_sha=de8220354834179d8fc696ee1de551a6154752f4
+last_sha_subject=feat(memory): add standalone web knowledge workspace
+last_sha_date=2026-10-18T17:38:54+08:00

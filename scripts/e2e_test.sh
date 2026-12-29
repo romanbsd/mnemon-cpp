@@ -1156,6 +1156,119 @@ assert_not_contains "answer text stays out" "$(cat "$JUDGEDIR/err")" "private-pr
 stop_mock
 
 # ══════════════════════════════════════════════════════════════════════
+banner "Local web workspace (mnemon web)"
+# ══════════════════════════════════════════════════════════════════════
+
+WEBDIR="$TESTDATA/web"
+WEBAPI=/api/stores/default
+web_add() { $M --data-dir "$WEBDIR" remember --no-diff "$@" | jq -r .id; }
+WEB_OLD=$(web_add "Ferry leaves at nine" --cat fact --entities "Ferry,中文" --tags travel)
+WEB_NEW=$(web_add "Ferry leaves at ten, 100%_ sure" --cat decision --entities Ferry --imp 5)
+WEB_GONE=$(web_add "private removed content" --cat fact --source secret-agent)
+$M --data-dir "$WEBDIR" link "$WEB_NEW" "$WEB_OLD" --type supersedes > /dev/null
+$M --data-dir "$WEBDIR" forget "$WEB_GONE" > /dev/null
+web_state() { $M --data-dir "$WEBDIR" --readonly recall --basic ferry | jq -r 'map("\(.id) \(.access_count)") | join(",")'; }
+WEB_BEFORE=$(web_state)
+$M --data-dir "$WEBDIR" web --port 0 > "$WEBDIR/out" 2> "$WEBDIR/err" &
+WEBPID=$!
+for _ in $(seq 100); do grep -q stop "$WEBDIR/out" && break; sleep 0.1; done
+WEBURL=$(sed -n 's/^Mnemon Web: //p' "$WEBDIR/out")
+web() { curl -s --max-time 10 "$WEBURL$1"; }
+web_status() { curl -s --max-time 10 -o /dev/null -w '%{http_code}' --path-as-is "${@:2}" "$WEBURL$1"; }
+
+step "web — read-only API"
+assert_contains "loopback address" "$WEBURL" "http://127.0.0.1:"
+assert_jq "meta" "$(web /api/meta)" '[.initial_store, (.categories | length), (.edge_types | join(","))] | join(" ")' 'default 6 causal,entity,semantic,supersedes,temporal'
+assert_jq "stores" "$(web /api/stores)" '.stores | join(",")' 'default'
+assert_jq "overview skips deleted memories" "$(web $WEBAPI/overview)" '[.total, .by_category.fact, .entities[0].name, .entities[0].count, (.sources | join(",")), .tags[0], (.recent | length)] | map(tostring) | join(" ")' '2 1 Ferry 2 user travel 2'
+assert_jq "superseded memory" "$(web "$WEBAPI/memories/$WEB_OLD")" '[.superseded_by[0], (.replaces | length), .related[0].id] | map(tostring) | join(" ")' "$WEB_NEW 0 $WEB_NEW"
+assert_jq "superseding memory" "$(web "$WEBAPI/memories/$WEB_NEW")" '.replaces[0]' "$WEB_OLD"
+assert_jq "activity hides operation details" "$(web "$WEBAPI/activity")" '[(.items | any(has("detail"))), (.items[] | select(.operation == "forget") | .available)] | map(tostring) | join(" ")' 'false false'
+assert_jq "literal search" "$(web "$WEBAPI/memories?q=100%25_")" '.items | map(.id) | join(",")' "$WEB_NEW"
+assert_jq "filters combine" "$(web "$WEBAPI/memories?entity=%E4%B8%AD%E6%96%87&tag=travel&source=user&category=fact&importance=3&since=2000-01-01&until=2100-01-01&sort=updated")" '.total' '1'
+WEB_CURSOR=$(web "$WEBAPI/memories?limit=1&sort=importance" | jq -r .next_cursor)
+assert_jq "next page" "$(web "$WEBAPI/memories?limit=1&sort=importance&cursor=$WEB_CURSOR")" '[.items[0].id, .next_cursor] | join("|")' "$WEB_OLD|"
+assert_jq "reads leave no trace" "$(web_state | jq -R .)" '.' "$WEB_BEFORE"
+WEB_LIVE=$(web_add "Written while the server runs" --cat fact)
+assert_jq "new memories appear at once" "$(web "$WEBAPI/memories?limit=1")" '.items[0].id' "$WEB_LIVE"
+
+step "web — rejects bad queries"
+for Q in "limit=201" "limit=0" "sort=bad" "importance=6" "since=2026-99-99" "since=2026-10-19&until=2026-10-18" "category=bad" "cursor=garbage" "q=a&q=b" "unknown=x" "q=%zz" "q=%ff" "cursor=$WEB_CURSOR"; do
+  assert_jq "memories?$Q" "$(web_status "$WEBAPI/memories?$Q")" '.' '400'
+done
+assert_jq "error shape" "$(web "$WEBAPI/graph?cursor=x")" '.error' 'invalid query or cursor; restart from the first page'
+assert_jq "unknown focus" "$(web_status "$WEBAPI/graph?focus=missing")" '.' '404'
+assert_jq "deleted memory" "$(web_status "$WEBAPI/memories/$WEB_GONE")" '.' '404'
+
+step "web — only this machine and this origin"
+WEBHOST=${WEBURL#http://}
+web_guard() { assert_jq "$1" "$(web_status "$2" "${@:4}")" '.' "$3"; }
+web_guard "localhost" /api/meta 200 -H "Host: LOCALHOST:1"
+web_guard "IPv6 loopback" /api/meta 200 -H "Host: [::1]:1"
+web_guard "same origin" /api/meta 200 -H "Origin: http://$WEBHOST"
+web_guard "rebound domain" /api/meta 403 -H "Host: evil.test:8484"
+web_guard "lookalike host" /api/meta 403 -H "Host: 127.0.0.1.evil.test"
+web_guard "other origin" /api/meta 403 -H "Origin: https://evil.test"
+web_guard "other port" /api/meta 403 -H "Origin: http://127.0.0.1:1"
+web_guard "null origin" / 403 -H "Origin: null"
+web_guard "repeated origin" /api/meta 403 -H "Origin: http://$WEBHOST" -H "origin: http://$WEBHOST"
+web_guard "cross-site fetch" /api/meta 403 -H "Sec-Fetch-Site: cross-site"
+web_guard "POST" /api/meta 405 -X POST -d x=1
+web_guard "HEAD on the API" /api/meta 405 -I
+assert_contains "content security policy" "$(curl -sI "$WEBURL/")" "script-src 'self';"
+
+step "web — assets"
+curl -s "$WEBURL/" | cmp -s - web/dist/index.html && WEB_DIFF="" || WEB_DIFF="/"
+for F in $(cd web/dist && find . -type f ! -name .DS_Store | cut -c3-); do
+  curl -s "$WEBURL/$F" | cmp -s - "web/dist/$F" || WEB_DIFF="$WEB_DIFF $F"
+done
+assert_jq "every built file is served unchanged" "$(jq -n --arg d "$WEB_DIFF" '$d')" '.' ''
+web_guard "page address" "/s/default/memories/one" 200
+web_guard "missing file" /missing.js 404
+web_guard "path traversal" /../index.html 404
+web_guard "traversal without extension" /../../etc/passwd 404
+web_guard "unknown endpoint" /api/unknown 404
+
+step "web — stores it must not open"
+mkdir -p "$WEBDIR/data/escaped" "$WEBDIR/data/old"
+ln -s default "$WEBDIR/data/linked"
+ln -s "$WEBDIR/data/default/mnemon.db" "$WEBDIR/data/escaped/mnemon.db"
+python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE insights (id TEXT)")' "$WEBDIR/data/old/mnemon.db"
+web_guard "linked store" /api/stores/linked/overview 503
+web_guard "linked database" /api/stores/escaped/overview 503
+web_guard "old schema" /api/stores/old/overview 409
+web_guard "missing store" /api/stores/missing/overview 404
+assert_jq "no store was created" "$([ -e "$WEBDIR/data/missing" ] && echo true || echo false)" '.' 'false'
+assert_jq "linked stores are not listed" "$(web /api/stores)" '.stores | join(",")' 'default,old'
+
+step "web — graph limits"
+python3 - "$WEBDIR/data/default/mnemon.db" <<'EOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=10)
+at = "2026-01-01T00:00:00Z"
+db.executemany("INSERT INTO insights (id, content, category, importance, tags, entities, source, created_at, updated_at)"
+               " VALUES (?, 'node', 'fact', 3, '[]', '[]', 'bulk', ?, ?)", [(f"n{n:03}", at, at) for n in range(205)])
+db.executemany("INSERT INTO edges (source_id, target_id, edge_type, weight, metadata, created_at) VALUES (?, ?, 'entity', 1, '{}', ?)",
+               [(f"n{n:03}", f"n{(n + j) % 205:03}", at) for n in range(205) for j in range(1, 6)])
+db.commit()
+EOF
+assert_jq "200 nodes, 800 edges" "$(web "$WEBAPI/graph?source=bulk")" '[(.nodes | length), (.edges | length), .total, .truncated] | map(tostring) | join(" ")' '200 800 205 true'
+assert_jq "focus comes first" "$(web "$WEBAPI/graph?focus=n000&edge_type=entity&limit=3")" '[.total, (.nodes | length), .nodes[0].id] | map(tostring) | join(" ")' '11 3 n000'
+assert_jq "relevance with focus" "$(web "$WEBAPI/graph?focus=n000&q=node&sort=relevance&limit=2")" '.nodes[0].id' 'n000'
+
+step "web — command line"
+OUT=$($M --data-dir "$WEBDIR" web --port "${WEBURL##*:}" 2>&1 || true)
+assert_contains "port in use" "$OUT" "listen for web workspace"
+OUT=$($M --data-dir "$WEBDIR" web --port 70000 2>&1 || true)
+assert_contains "port out of range" "$OUT" "port must be between 0 and 65535"
+OUT=$($M --data-dir "$WEBDIR" --readonly web --port 0 2>&1 || true)
+assert_contains "--readonly" "$OUT" "web uses live read-only access; --readonly selects an immutable CLI snapshot and cannot be used with web"
+kill -TERM "$WEBPID"
+WEBEXIT=0
+wait "$WEBPID" || WEBEXIT=$?
+assert_jq "stops cleanly" "$WEBEXIT" '.' '0'
+
+# ══════════════════════════════════════════════════════════════════════
 banner "Milestone 10: Auto-Prune Lifecycle"
 # ══════════════════════════════════════════════════════════════════════
 

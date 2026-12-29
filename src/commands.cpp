@@ -23,6 +23,7 @@
 #include "uuid.hpp"
 #include "vector_math.hpp"
 #include "viz.hpp"
+#include "web.hpp"
 
 #include <algorithm>
 #include <CLI/CLI.hpp>
@@ -1899,6 +1900,25 @@ int run_mnemon(int argc, char** argv) {
   app.add_subcommand("update", "Update the npm-managed Mnemon CLI")->callback([] {
     throw std::runtime_error("this Mnemon installation is not managed by npm; "
                              "migrate once with: npm install --global @mnemon-dev/mnemon@latest");
+  });
+
+  // --- web ---
+  auto* web = app.add_subcommand("web", "Browse agent memories in a local knowledge workspace");
+  int web_port = 8484;
+  web->add_option("--port", web_port, "loopback HTTP port (0 chooses an available port)");
+  web->callback([&] {
+    if (g_readonly) {
+      throw std::runtime_error("web uses live read-only access; --readonly selects an immutable CLI snapshot and "
+                               "cannot be used with web");
+    }
+    const auto store = resolve_store();
+    if (!mnemon::paths::valid_store_name(store)) {
+      throw std::runtime_error("invalid store name \"" + store + "\"");
+    }
+    if (web_port < 0 || web_port > 65535) {
+      throw std::runtime_error("--port must be between 0 and 65535");
+    }
+    mnemon::serve_web(g_data_dir, store, kVersion, web_port);
   });
 
   // --- viz ---
