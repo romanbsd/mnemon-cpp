@@ -276,3 +276,19 @@ TEST_CASE("supersedes probe failures other than CHECK do not rebuild the edges t
   CHECK(count_rows(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='guard'") == 1);
   sqlite3_close(raw);
 }
+
+TEST_CASE("compact drops free pages") {
+  TempDir dir;
+  const std::string dbpath = dir.string() + "/mnemon.db";
+  auto db = Database::open_readwrite(dir.string());
+  sqlite3* raw = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &raw) == SQLITE_OK);
+  exec_or_fail(raw, "CREATE TABLE filler (b BLOB);"
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)"
+                    " INSERT INTO filler SELECT zeroblob(8192) FROM n;"
+                    "DELETE FROM filler");
+  const auto [before, after] = db->compact();
+  CHECK(after < before);
+  CHECK(count_rows(raw, "PRAGMA freelist_count") == 0);
+  sqlite3_close(raw);
+}

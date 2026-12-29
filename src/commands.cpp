@@ -995,10 +995,19 @@ int run_mnemon(int argc, char** argv) {
   gc->add_option("--threshold", gc_thr);
   gc->add_option("--limit", gc_lim);
   gc->add_option("--keep", gc_keep);
+  bool gc_compact = false;
+  gc->add_flag("--compact", gc_compact, "rewrite the database with VACUUM to speed up cold recalls");
   gc->callback([&] {
     require_positive_limit("--limit", gc_lim);
     require_non_negative_float("--threshold", gc_thr);
     auto db = open_db();
+    if (gc_compact) {
+      require_writable_mode("gc --compact");
+      const auto [before, after] = db->compact();
+      db->log_op("gc_compact", "", "bytes " + std::to_string(before) + " -> " + std::to_string(after));
+      print_json(nlohmann::json{{"status", "compacted"}, {"bytes_before", before}, {"bytes_after", after}});
+      return;
+    }
     if (!gc_keep.empty()) {
       require_writable_mode("gc --keep");
       auto ins = db->get_insight_by_id(gc_keep);

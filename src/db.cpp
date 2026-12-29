@@ -1100,6 +1100,29 @@ std::vector<std::string> Database::auto_prune_with_result(int max_insights,
   return pruned_ids;
 }
 
+// Recall updates access counters on every hit, which scatters table pages across
+// the file and makes a cold recall read at random-I/O speed. VACUUM restores
+// table order; it needs an exclusive lock and briefly doubles disk usage.
+std::pair<int64_t, int64_t> Database::compact() {
+  const auto run = [&](const char* what, const char* sql) {
+    try {
+      exec_sql(sql);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string(what) + ": " + e.what());
+    }
+  };
+  const auto size = [&]() -> int64_t {
+    std::error_code ec;
+    const auto n = fs::file_size(sqlite3_db_filename(db_, "main"), ec);
+    return ec ? 0 : static_cast<int64_t>(n);
+  };
+  run("checkpoint", "PRAGMA wal_checkpoint(TRUNCATE)");
+  const int64_t before = size();
+  run("vacuum", "VACUUM");
+  run("checkpoint", "PRAGMA wal_checkpoint(TRUNCATE)");
+  return {before, size()};
+}
+
 void Database::boost_retention(const std::string& id) {
   update_active_insight(db_,
                         "UPDATE insights SET access_count = access_count + 3, last_accessed_at = ?, updated_at = ? "

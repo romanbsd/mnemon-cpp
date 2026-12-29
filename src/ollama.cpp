@@ -203,6 +203,9 @@ OllamaClient OllamaClient::from_env_with_model(const std::string& model_override
       }
     }
   }
+  if (const char* v = std::getenv("MNEMON_EMBED_KEEP_ALIVE"); v && *v) {
+    c.keep_alive = v;
+  }
   if (const char* key = std::getenv("MNEMON_EMBED_API_KEY"); key && *key) {
     c.api_key = key;
   }
@@ -252,6 +255,9 @@ std::string OllamaClient::embedding_request_json(const std::string& text, EmbedT
   }
   if (dimensions > 0) {
     body["dimensions"] = dimensions;
+  }
+  if (api == EmbedApi::Ollama && !keep_alive.empty()) {
+    body["keep_alive"] = keep_alive;
   }
   return body.dump();
 }
