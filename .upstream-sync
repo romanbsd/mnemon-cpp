@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=16bfe05f041c7dac3534e6cc7addd3d5c40d1757
-last_sha_subject=refactor(memory): index bounded reads and graph neighborhoods
-last_sha_date=2026-10-03T18:55:21+08:00
+last_sha=431b81b19b7f73fc240bf6b8387baedf198ae2ec
+last_sha_subject=fix(store): reject busy checkpoints during compaction
+last_sha_date=2026-10-03T19:08:12+08:00

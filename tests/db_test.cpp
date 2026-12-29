@@ -366,3 +366,28 @@ TEST_CASE("active insight indexes replace the single-column ones") {
   }
   sqlite3_close(raw);
 }
+
+// Upstream 431b81b1: a reader pinning the WAL must not be reported as success.
+TEST_CASE("compact reports a busy checkpoint and works once readers finish") {
+  TempDir dir;
+  const std::string dbpath = dir.string() + "/mnemon.db";
+  auto db = Database::open_readwrite(dir.string());
+  sqlite3* reader = nullptr;
+  REQUIRE(sqlite3_open(dbpath.c_str(), &reader) == SQLITE_OK);
+  exec_or_fail(reader, "BEGIN");
+  count_rows(reader, "SELECT COUNT(*) FROM insights");
+  db->insert_insight(make_insight("a"));
+  std::string message;
+  try {
+    db->compact();
+  } catch (const std::exception& e) {
+    message = e.what();
+  }
+  CHECK(message.starts_with("checkpoint: database busy: checkpointed "));
+  exec_or_fail(reader, "ROLLBACK");
+  sqlite3_close(reader);
+  db->compact();
+  CHECK(db->get_insight_by_id("a").has_value());
+  db.reset();
+  CHECK_THROWS(Database::open_readonly(dir.string())->compact());
+}
