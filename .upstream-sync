@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=28254a28122861bbdbb7758f0a569cda94ba8fed
-last_sha_subject=fix(embed): give fallback probes a separate timeout
-last_sha_date=2026-12-03T21:13:46+08:00
+last_sha=3065a70df356509021ef1c445030e041cc0081f8
+last_sha_subject=fix(memory): apply --cat and --source to smart recall
+last_sha_date=2026-12-07T02:11:11-08:00

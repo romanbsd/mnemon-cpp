@@ -729,7 +729,8 @@ int run_mnemon(int argc, char** argv) {
     auto known_ents = db->load_known_entities();
     auto qents = mnemon::graph_eng::extract_entities_indexed(rec_query, known_ents);
     auto resp =
-        mnemon::search_engine::intent_aware_recall(*db, rec_query, qvec, qents, rec_limit, ov);
+        mnemon::search_engine::intent_aware_recall(*db, rec_query, qvec, qents, rec_limit, ov,
+                                                   {.category = rec_cat, .source = rec_source});
     for (const auto& r : resp.results) {
       db->increment_access_count(r.insight.id);
     }

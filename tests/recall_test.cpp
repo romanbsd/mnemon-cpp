@@ -105,3 +105,50 @@ TEST_CASE("transitions are ranked by intent and similarity, not raw edge weight"
   // Equal scores fall back to the id.
   CHECK(rank_transitions("root", noise, {}, get_weights(Intent::General), nullptr).front().id == "noise1");
 }
+
+// Upstream 3065a70d: excluded insights must not take anchor or beam slots, nor
+// bridge the graph, but one of them may still mark a result as superseded.
+TEST_CASE("a recall filter confines graph traversal") {
+  TempStore store;
+  auto db = Database::open_readwrite(store.path.string());
+  const auto old = time_util::parse_rfc3339("2020-01-01T00:00:00Z");
+  const auto add = [&](const std::string& id, const std::string& content, const std::string& source, TimePoint at) {
+    auto ins = make_insight(id, content);
+    ins.source = source;
+    ins.created_at = ins.updated_at = at;
+    db->insert_insight(ins);
+  };
+  const auto link = [&](const std::string& from, const std::string& to, double weight,
+                        EdgeType type = EdgeType::semantic) {
+    db->insert_edge({from, to, type, weight, {}, old});
+  };
+  add("root", "auth entry point", "agent", old);
+  add("near", "weakly linked note", "agent", old);
+  add("far", "second hop note", "agent", old);
+  add("outside", "another writer's note", "user", old);
+  add("behind-outside", "linked only through that note", "agent", old);
+  link("root", "near", 0.1);
+  link("near", "far", 1);
+  link("root", "outside", 1);
+  link("outside", "behind-outside", 1);
+  link("outside", "root", 1, EdgeType::supersedes);
+  // Enough stronger excluded neighbors to push "near" out of the beam.
+  for (int i = 0; i < 12; ++i) {
+    add("crowd-" + std::to_string(i), "crowding note", "user", old);
+    link("root", "crowd-" + std::to_string(i), 0.9);
+  }
+  // Too recent for the linked notes to be time anchors.
+  for (int i = 0; i < 20; ++i) {
+    add("filler-" + std::to_string(i), "unrelated inventory", "agent", old + std::chrono::hours(24 * (i + 1)));
+  }
+  const auto resp = intent_aware_recall(*db, "auth", {}, {}, 100, Intent::General, {.source = "agent"});
+  std::unordered_map<std::string, bool> got;
+  for (const auto& r : resp.results) {
+    CHECK(r.insight.source == "agent");
+    got[r.insight.id] = r.superseded;
+  }
+  CHECK(got.contains("far"));
+  CHECK_FALSE(got.contains("behind-outside"));
+  REQUIRE(got.contains("root"));
+  CHECK(got["root"]);
+}
