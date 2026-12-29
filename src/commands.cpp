@@ -1592,11 +1592,11 @@ int run_mnemon(int argc, char** argv) {
         if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Duplicate) {
           action = "skipped";
           if (!dres.matches.empty()) replaced_id = dres.matches[0].id;
-        } else if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Conflict ||
-                   dres.suggestion == mnemon::search_engine::DiffSuggestion::Update) {
+        } else if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Update) {
           action = "updated";
           if (!dres.matches.empty()) replaced_id = dres.matches[0].id;
         } else {
+          // Includes CONFLICT: like remember, keep both records for review.
           action = "added";
         }
       }
