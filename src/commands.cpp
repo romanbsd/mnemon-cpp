@@ -1761,6 +1761,14 @@ int run_mnemon(int argc, char** argv) {
     print_json(summary);
   });
 
+  // --- update ---
+  // npm-managed installs handle this in their launcher; reaching the binary
+  // means the install is not npm-managed.
+  app.add_subcommand("update", "Update the npm-managed Mnemon CLI")->callback([] {
+    throw std::runtime_error("this Mnemon installation is not managed by npm; "
+                             "migrate once with: npm install --global @mnemon-dev/mnemon@latest");
+  });
+
   // --- viz ---
   auto* viz = app.add_subcommand("viz", "Export knowledge graph for visualization");
   std::string viz_format = "dot";
