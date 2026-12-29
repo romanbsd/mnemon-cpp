@@ -170,6 +170,12 @@ fi
 # Clean previous test data
 rm -rf "$TESTDATA"
 mkdir -p "$TESTDIR"
+
+# Setup and eject write to user-global directories (~/.hermes, ~/.config/alma,
+# ~/.mnemon/prompt). Never let the suite reach the developer's own.
+export HOME="$TESTDATA/home"
+mkdir -p "$HOME"
+unset MNEMON_DATA_DIR MNEMON_STORE CLAUDE_CONFIG_DIR KIMI_CODE_HOME PI_CODING_AGENT_DIR ALMA_CONFIG_DIR
 echo -e "  ${DIM}  Test data: $TESTDATA/${RESET}"
 
 # ══════════════════════════════════════════════════════════════════════
@@ -2157,6 +2163,87 @@ assert_contains "error mentions pi" "$OUT" "pi"
 step "setup --target pi --eject --yes — removes integration"
 OUT=$(cd "$PI_SETUP_DIR" && $M --data-dir "$PI_SETUP_DIR" setup --eject --target pi --yes 2>&1 || true)
 assert_not_contains "pi SKILL.md removed" "$(ls "$PI_SETUP_DIR/.pi/skills/mnemon/" 2>/dev/null || echo 'removed')" "SKILL.md"
+
+# ══════════════════════════════════════════════════════════════════════
+banner "Setup: Alma integration"
+# ══════════════════════════════════════════════════════════════════════
+
+ALMA_HOME="$TESTDATA/setup_alma_home"
+ALMA_DIR="$ALMA_HOME/.config/alma"
+ALMA_BRIDGE="$ALMA_DIR/mnemon-bridge"
+mkdir -p "$ALMA_HOME/bin" "$ALMA_DIR"
+ln -s "$M" "$ALMA_HOME/bin/mnemon"
+alma() { HOME="$ALMA_HOME" PATH="$ALMA_HOME/bin:$PATH" MNEMON_DATA_DIR="$ALMA_HOME/data" "$@" 2>&1; }
+alma $M remember --no-diff "Alma hot index decision" --cat decision --imp 5 > /dev/null
+cat > "$ALMA_DIR/hooks.json" <<'EOF'
+{"version": 2, "hooks": {
+  "app.ready": [{"matcher": ".*", "hooks": [{"command": "/keep/warmup.sh"}, {"command": "/old/mnemon-bridge/prime.sh"}]}],
+  "tool.willExecute": [{"matcher": "^bash$", "hooks": [{"command": "/keep/audit.sh"}]}]}}
+EOF
+printf 'User notes\n' > "$ALMA_DIR/MEMORY.md"
+
+step "global flags work after the command, and command names work as text"
+ARGDIR="$TESTDATA/global_flags"
+OUT=$($M remember --no-diff status is link --data-dir "$ARGDIR" --store other 2>&1 || true)
+assert_jq "text made of command names is stored" "$OUT" '.content' 'status is link'
+OUT=$($M status --store other --data-dir "$ARGDIR" --readonly 2>&1 || true)
+assert_jq "status reads the store named after it" "$OUT" '.total_insights' '1'
+OUT=$($M store create status --data-dir "$ARGDIR" 2>&1 || true)
+assert_contains "store named like a command" "$OUT" 'status'
+assert_not_contains "only store create ran" "$OUT" 'total_insights'
+OUT=$($M gc --readonly --data-dir "$ARGDIR" --store other --keep x 2>&1 || true)
+assert_contains "trailing --readonly still blocks writes" "$OUT" 'readonly'
+
+step "setup --target alma --yes — installs skill, shim and hook"
+OUT=$(alma $M setup --target alma --yes || true)
+assert_contains "alma setup completes" "$OUT" "Setup complete!"
+for pair in skills/mnemon/SKILL.md:SKILL.md mnemon-bridge/mem:mem.sh mnemon-bridge/prime.sh:prime.sh; do
+  if cmp -s "$ALMA_DIR/${pair%%:*}" "$PROJECT_DIR/setup_assets/alma/${pair##*:}"; then
+    pass "${pair%%:*} installed" "(identical)"
+  else
+    fail "${pair%%:*} installed" "(missing or differs)"
+  fi
+done
+if [ -x "$ALMA_BRIDGE/mem" ] && [ -x "$ALMA_BRIDGE/prime.sh" ]; then
+  pass "alma scripts are executable" ""
+else
+  fail "alma scripts are executable" ""
+fi
+
+step "setup --target alma — replaces only its own hooks, also on reinstall"
+alma $M setup --target alma --yes > /dev/null || true
+ALMA_HOOKS=$(cat "$ALMA_DIR/hooks.json" 2>/dev/null || echo '{}')
+assert_jq "app.ready commands" "$ALMA_HOOKS" '[.hooks["app.ready"][].hooks[].command] | join(" ")' "/keep/warmup.sh $ALMA_BRIDGE/prime.sh"
+assert_jq "alma hook entry" "$ALMA_HOOKS" '.hooks["app.ready"][1] | [.matcher, .hooks[0].timeout, .hooks[0].enabled] | map(tostring) | join(" ")' '.* 5000 true'
+assert_jq "other events and version kept" "$ALMA_HOOKS" '[.version, .hooks["tool.willExecute"][0].hooks[0].command] | map(tostring) | join(" ")' '2 /keep/audit.sh'
+if command -v sqlite3 >/dev/null 2>&1; then
+  assert_contains "hot index seeded" "$(cat "$ALMA_DIR/MEMORY.md")" "Alma hot index decision"
+fi
+
+step "setup --eject --target alma — keeps user data"
+printf 'User notes\n\n<!-- mnemon:begin -->\nblock\n<!-- mnemon:end -->\nMore notes\n' > "$ALMA_DIR/MEMORY.md"
+echo draft > "$ALMA_BRIDGE/draft.md"
+OUT=$(alma $M setup --eject --target alma --yes || true)
+assert_contains "alma eject ran" "$OUT" "Removing Alma integration"
+assert_jq "only the memory block is stripped" "$(jq -Rs . < "$ALMA_DIR/MEMORY.md")" '. | @json' '"User notes\n\nMore notes\n"'
+assert_jq "user files stay in the bridge dir" "$(ls -A "$ALMA_BRIDGE" | jq -Rsc .)" '. | @json' '"draft.md\n"'
+assert_jq "foreign hooks stay" "$(cat "$ALMA_DIR/hooks.json")" '[.hooks[][].hooks[].command] | join(" ")' '/keep/warmup.sh /keep/audit.sh'
+assert_not_contains "alma skill removed" "$(ls "$ALMA_DIR")" "skills"
+
+step "setup --eject --target alma — half a marker is an error, empty config is removed"
+printf 'Notes\n<!-- mnemon:begin -->\n' > "$ALMA_DIR/MEMORY.md"
+echo '{"version": 2}' > "$ALMA_DIR/hooks.json"
+if OUT=$(alma $M setup --eject --target alma --yes); then
+  fail "half marker fails the eject" "(exit 0)"
+else
+  pass "half marker fails the eject" "(nonzero exit)"
+fi
+assert_contains "half marker error" "$OUT" "malformed markers in $ALMA_DIR/MEMORY.md; left untouched"
+assert_contains "half-marked file untouched" "$(cat "$ALMA_DIR/MEMORY.md")" "mnemon:begin"
+if [ -e "$ALMA_DIR/hooks.json" ]; then fail "version-only hooks.json removed" "(still present)"; else pass "version-only hooks.json removed" ""; fi
+printf '<!-- mnemon:begin -->\nx\n<!-- mnemon:end -->\n' > "$ALMA_DIR/MEMORY.md"
+alma $M setup --eject --target alma --yes > /dev/null || true
+if [ -e "$ALMA_DIR/MEMORY.md" ]; then fail "block-only MEMORY.md removed" "(still present)"; else pass "block-only MEMORY.md removed" ""; fi
 
 # ══════════════════════════════════════════════════════════════════════
 banner "Milestone 15: Index-Aware Entity Extraction (Fourth Path)"

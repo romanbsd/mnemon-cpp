@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -827,11 +828,34 @@ static Environment detect_hermes() {
   return detect_skill_environment("hermes", "Hermes Agent", "hermes", global_dir, global_dir.string());
 }
 
+// Alma reads hooks only from its user-global directory.
+static Environment detect_alma() {
+  const fs::path config_dir = fs::path(home_dir()) / ".config" / "alma";
+  Environment env;
+  env.name = "alma";
+  env.display = "Alma";
+  env.config_dir = config_dir.string();
+  std::error_code ec;
+  env.detected = fs::exists("/Applications/Alma.app", ec);
+  if (look_path("alma", env.bin_path)) {
+    env.detected = true;
+  }
+  env.installed = fs::exists(config_dir / "skills" / "mnemon" / "SKILL.md", ec);
+  if (!env.installed) {
+    try {
+      env.installed = json_contains_mnemon(read_json_file(config_dir / "hooks.json"));
+    } catch (const std::exception&) {
+    }
+  }
+  return env;
+}
+
 static std::vector<Environment> detect_environments(bool global) {
   return {detect_claude(global),     detect_codex(global),     detect_cursor(global),    detect_zcode(global),
           detect_minimax(global),    detect_trae(global),      detect_qoder(global),     detect_qoderwork(),
           detect_codebuddy(global),  detect_workbuddy(global), detect_kimi(),            detect_opencode(global),
-          detect_openclaw(global),   detect_nanobot(global),   detect_pi(global),        detect_hermes()};
+          detect_openclaw(global),   detect_nanobot(global),   detect_pi(global),        detect_hermes(),
+          detect_alma()};
 }
 
 // --- install pieces ---
@@ -2746,6 +2770,203 @@ static int minimax_eject(const std::string& config_dir) {
   return errs;
 }
 
+// --- alma ---
+
+static constexpr std::string_view kAlmaBeginMark = "<!-- mnemon:begin -->";
+static constexpr std::string_view kAlmaEndMark = "<!-- mnemon:end -->";
+
+// Drops mnemon commands from every event, keeping the other commands of a group.
+static void remove_alma_hooks(nlohmann::json& data) {
+  if (!data.contains("hooks") || !data["hooks"].is_object()) {
+    return;
+  }
+  auto& hooks = data["hooks"];
+  for (auto it = hooks.begin(); it != hooks.end();) {
+    if (!it.value().is_array()) {
+      ++it;
+      continue;
+    }
+    nlohmann::json kept = nlohmann::json::array();
+    for (auto group : it.value()) {
+      if (group.is_object() && group.contains("hooks") && group["hooks"].is_array()) {
+        group["hooks"] = filter_hook_array(group["hooks"]);
+        if (!group["hooks"].empty()) {
+          kept.push_back(std::move(group));
+        }
+      } else if (!json_contains_mnemon(group)) {
+        kept.push_back(std::move(group));
+      }
+    }
+    if (kept.empty()) {
+      it = hooks.erase(it);
+    } else {
+      it.value() = std::move(kept);
+      ++it;
+    }
+  }
+  if (hooks.empty()) {
+    data.erase("hooks");
+  }
+}
+
+static fs::path alma_register_hooks(const std::string& config_dir) {
+  fs::path path = fs::path(config_dir) / "hooks.json";
+  nlohmann::json data = read_json_file(path);
+  auto& hooks = prepare_hook_object(data, remove_alma_hooks);
+  const std::string command = fs::absolute(fs::path(config_dir) / "mnemon-bridge" / "prime.sh").string();
+  append_hook_entry(hooks, "app.ready",
+                    {{"matcher", ".*"},
+                     {"hooks", nlohmann::json::array({{{"command", command}, {"timeout", 5000}, {"enabled", true}}})}});
+  write_json_file(path, data);
+  return path;
+}
+
+// Removes the mnemon block from MEMORY.md, keeping the text around it. A file
+// that held only the block is deleted.
+static void alma_strip_memory_block(const std::string& config_dir) {
+  const fs::path path = fs::path(config_dir) / "MEMORY.md";
+  std::string text;
+  if (!read_file_if_exists(path, text)) {
+    return;
+  }
+  const size_t start = text.find(kAlmaBeginMark);
+  if (start == std::string::npos) {
+    return;
+  }
+  const size_t end = text.find(kAlmaEndMark, start);
+  if (end == std::string::npos) {
+    throw std::runtime_error("malformed markers in " + path.string() + "; left untouched");
+  }
+  std::string out = text.substr(0, start);
+  for (int i = 0; i < 2 && out.ends_with('\n'); ++i) {
+    out.pop_back();
+  }
+  std::string suffix = text.substr(end + kAlmaEndMark.size());
+  if (suffix.starts_with('\n')) {
+    suffix.erase(0, 1);
+  }
+  if (!out.empty() && !suffix.empty()) {
+    out += "\n\n";
+  }
+  out += suffix;
+  if (out.find_first_not_of(" \t\r\n\v\f") == std::string::npos) {
+    fs::remove(path);
+    return;
+  }
+  out.erase(out.find_last_not_of('\n') + 1);
+  out += '\n';
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  file << out;
+  file.close();
+  if (!file) {
+    throw std::runtime_error("write " + path.string());
+  }
+}
+
+static int alma_eject(const std::string& config_dir) {
+  int errs = 0;
+  std::cout << "\nRemoving Alma integration (" << config_dir << ")...\n";
+
+  // Backups and drafts in the bridge directory are user data and stay.
+  const fs::path bridge = fs::path(config_dir) / "mnemon-bridge";
+  std::error_code ec;
+  for (const char* name : {"prime.sh", "mem", "alma-hook.log"}) {
+    fs::remove(bridge / name, ec);
+    if (ec) {
+      status_error("Hooks", ec.message());
+      ++errs;
+      break;
+    }
+  }
+  if (errs == 0) {
+    status_ok("Hooks", bridge.string() + " removed");
+  }
+  fs::remove_all(bridge / ".prime.lock", ec);
+  remove_if_empty_dir(bridge);
+
+  const fs::path hooks_path = fs::path(config_dir) / "hooks.json";
+  try {
+    nlohmann::json data = read_json_file(hooks_path);
+    remove_alma_hooks(data);
+    if (data.size() == 1 && data.contains("version")) {
+      data.erase("version");
+    }
+    write_or_remove_json_file(hooks_path, data);
+    status_ok("Hooks config", hooks_path.string() + " cleaned");
+  } catch (const std::exception& e) {
+    status_error("Hooks config", e.what());
+    ++errs;
+  }
+
+  remove_skill_tree(config_dir, errs);
+
+  // A stale block would keep reaching Alma with nothing left to refresh it.
+  try {
+    alma_strip_memory_block(config_dir);
+    status_ok("Hot index", "MEMORY.md mnemon block removed");
+  } catch (const std::exception& e) {
+    status_error("Hot index", e.what());
+    ++errs;
+  }
+  remove_if_empty_dir(config_dir);
+  return errs;
+}
+
+static bool install_alma(const Environment& env, const RunOptions& opt) {
+  const std::string& config_dir = env.config_dir;
+  const fs::path bridge = fs::path(config_dir) / "mnemon-bridge";
+  const fs::path shim = bridge / "mem";
+  init_default_store(opt.data_dir); // the hot index is read from it
+  std::cout << "\nSetting up Alma (" << config_dir << ")...\n";
+
+  std::cout << "\n[1/4] Skill\n";
+  if (!report_path_action("Skill", [&] { return write_skill_file(config_dir, mnemon::embedded::alma_SKILL_md()); })) {
+    return false;
+  }
+  std::cout << "\n[2/4] Shim\n";
+  if (!report_path_action("Shim: mem", [&] {
+        if (fs::create_directories(bridge)) {
+          fs::permissions(bridge, fs::perms::owner_all);
+        }
+        write_bytes(shim, mnemon::embedded::alma_mem_sh(), 0755);
+        return shim;
+      })) {
+    return false;
+  }
+  std::cout << "\n[3/4] Hook\n";
+  if (!report_path_action("Hook: prime", [&] {
+        write_bytes(bridge / "prime.sh", mnemon::embedded::alma_prime_sh(), 0755);
+        return bridge / "prime.sh";
+      })) {
+    return false;
+  }
+  std::cout << "\n[4/4] Config\n";
+  if (!report_path_action("Hooks config", [&] { return alma_register_hooks(config_dir); }, true)) {
+    return false;
+  }
+
+  // Best effort: the hook does the same on the next app start.
+  std::string quoted = "'";
+  for (char c : shim.string()) {
+    quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+  }
+  const int status = std::system((quoted + "' sync >/dev/null 2>&1").c_str());
+  if (status != 0) {
+    std::cout << "  note      hot index not seeded yet (exit status " << (WIFEXITED(status) ? WEXITSTATUS(status) : -1)
+              << "); the app.ready hook will retry\n";
+  }
+
+  std::cout << "\nSetup complete!\n";
+  std::cout << "  Skill     " << config_dir << "/skills/mnemon/SKILL.md\n";
+  std::cout << "  Shim      " << config_dir << "/mnemon-bridge/mem\n";
+  std::cout << "  Hook      " << config_dir << "/mnemon-bridge/prime.sh (app.ready)\n";
+  std::cout << "  Hot index " << config_dir << "/MEMORY.md (mnemon block)\n";
+  std::cout << "\nRestart Alma to activate the mnemon skill and hot-index hook.\n";
+  std::cout << "Alma has no project-local hook config; this install is user-global.\n";
+  std::cout << "Run 'mnemon setup --eject --target alma' to remove.\n";
+  return true;
+}
+
 static bool install_env(const Environment* env, bool global, bool setup_yes, const RunOptions& opt) {
   if (env->name == "claude-code") {
     return install_claude_code(*env, global, setup_yes, opt);
@@ -2794,6 +3015,9 @@ static bool install_env(const Environment* env, bool global, bool setup_yes, con
   }
   if (env->name == "hermes") {
     return install_hermes(*env, setup_yes, opt);
+  }
+  if (env->name == "alma") {
+    return install_alma(*env, opt);
   }
   return false;
 }
@@ -2861,6 +3085,9 @@ static int eject_env(const Environment* env, bool yes) {
     int errs = pi_eject(env->config_dir);
     eject_markdown("AGENTS.md", "Remove memory guidance from ./AGENTS.md?", yes);
     return errs;
+  }
+  if (env->name == "alma") {
+    return alma_eject(env->config_dir);
   }
   if (env->name == "hermes") {
     int errs = hermes_eject(env->config_dir);
@@ -2991,8 +3218,8 @@ static void run_eject_flow(const RunOptions& opt) {
 } // namespace
 
 void run(const RunOptions& opt) {
-  if (!opt.target.empty() && opt.target != "claude-code" && opt.target != "codex" && opt.target != "cursor" && opt.target != "zcode" && opt.target != "minimax-code" && opt.target != "trae" && opt.target != "qoder" && opt.target != "qoderwork" && opt.target != "codebuddy" && opt.target != "workbuddy" && opt.target != "kimi" && opt.target != "opencode" && opt.target != "openclaw" && opt.target != "nanobot" && opt.target != "pi" && opt.target != "hermes") {
-    throw std::runtime_error("invalid target \"" + opt.target + "\" (must be claude-code, codex, cursor, zcode, minimax-code, trae, qoder, qoderwork, codebuddy, workbuddy, kimi, opencode, openclaw, nanobot, pi, or hermes)");
+  if (!opt.target.empty() && opt.target != "claude-code" && opt.target != "codex" && opt.target != "cursor" && opt.target != "zcode" && opt.target != "minimax-code" && opt.target != "trae" && opt.target != "qoder" && opt.target != "qoderwork" && opt.target != "codebuddy" && opt.target != "workbuddy" && opt.target != "kimi" && opt.target != "opencode" && opt.target != "openclaw" && opt.target != "nanobot" && opt.target != "pi" && opt.target != "hermes" && opt.target != "alma") {
+    throw std::runtime_error("invalid target \"" + opt.target + "\" (must be claude-code, codex, cursor, zcode, minimax-code, trae, qoder, qoderwork, codebuddy, workbuddy, kimi, opencode, openclaw, nanobot, pi, hermes, or alma)");
   }
   if (opt.eject) {
     run_eject_flow(opt);

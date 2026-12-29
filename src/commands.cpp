@@ -423,6 +423,7 @@ static nlohmann::json compact_recall_result_json(const mnemon::search_engine::Re
 int run_mnemon(int argc, char** argv) {
   CLI::App app{"Mnemon is a standalone memory daemon based on MAGMA's four-graph architecture."};
   app.set_help_flag("-h,--help", "Print this help message and exit");
+  app.fallthrough(); // global flags may follow the command
   app.add_flag_function("-v,--version", [](int) {
     std::cout << kVersion << "\n";
     std::exit(0);
@@ -1327,7 +1328,7 @@ int run_mnemon(int argc, char** argv) {
   bool setup_eject = false;
   bool setup_yes = false;
   bool setup_global = false;
-  setup->add_option("--target", setup_target)->description("claude-code | codex | cursor | zcode | minimax-code | trae | qoder | qoderwork | codebuddy | workbuddy | kimi | opencode | openclaw | nanobot | pi | hermes");
+  setup->add_option("--target", setup_target)->description("claude-code | codex | cursor | zcode | minimax-code | trae | qoder | qoderwork | codebuddy | workbuddy | kimi | opencode | openclaw | nanobot | pi | hermes | alma");
   setup->add_flag("--eject", setup_eject);
   setup->add_flag("--yes", setup_yes);
   setup->add_flag("--global", setup_global);
@@ -1771,6 +1772,14 @@ int run_mnemon(int argc, char** argv) {
       std::cerr << "written to " << viz_output << "\n";
     }
   });
+
+  // Words after a command are its arguments, even when they name another command.
+  for (CLI::App* command : app.get_subcommands({})) {
+    command->subcommand_fallthrough(false);
+    for (CLI::App* nested : command->get_subcommands({})) {
+      nested->subcommand_fallthrough(false);
+    }
+  }
 
   try {
     app.parse(argc, argv);
