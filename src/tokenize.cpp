@@ -107,12 +107,13 @@ static bool is_word_char(uint32_t cp) {
   return c == UnicodeClass::letter || c == UnicodeClass::digit;
 }
 
-// Vowel signs and other combining marks belong to the word before them.
+// Vowel signs, other combining marks and the zero-width joiner of Indic
+// conjuncts belong to the word before them.
 // Variation selectors only pick how a symbol is drawn, so they separate words.
 static bool continues_word(uint32_t cp) {
   const bool variation_selector =
       (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x180B && cp <= 0x180F && cp != 0x180E) || (cp >= 0xE0100 && cp <= 0xE01EF);
-  return unicode_class(cp) == UnicodeClass::mark && !variation_selector;
+  return cp == 0x200D || (unicode_class(cp) == UnicodeClass::mark && !variation_selector);
 }
 
 // Lowercase ASCII, split alnum/Latin words (minus stopwords), and bigram Han sequences.
