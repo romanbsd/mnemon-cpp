@@ -4,6 +4,8 @@
 #include "intent.hpp"
 #include "model.hpp"
 
+#include <unordered_map>
+#include <span>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,6 +48,20 @@ struct RecallResponse {
 RecallResponse intent_aware_recall(Database& db, std::string_view query, const std::vector<float>& query_vec,
                                    const std::vector<std::string>& query_entities, int limit,
                                    std::optional<Intent> intent_override);
+
+using EmbeddingMap = std::unordered_map<std::string, std::vector<float>>;
+
+// A step from one node to a neighbor; delta is what it adds to the path score.
+struct Transition {
+  std::string id;
+  EdgeType edge_type;
+  double delta{0};
+};
+
+// Best first by the same intent and similarity terms beam search scores with.
+std::vector<Transition> rank_transitions(const std::string& node_id, const std::vector<Edge>& edges,
+                                         std::span<const float> query_vec, const IntentWeights& weights,
+                                         const EmbeddingMap* embeddings);
 
 } // namespace search_engine
 } // namespace mnemon
