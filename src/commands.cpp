@@ -973,7 +973,7 @@ int run_mnemon(int argc, char** argv) {
     if (!rel_edge.empty()) {
       auto p = mnemon::parse_edge_type(rel_edge);
       if (!p) {
-        throw CLI::ValidationError("invalid edge type \"" + rel_edge + "\"; valid: temporal, semantic, causal, entity");
+        throw CLI::ValidationError("invalid edge type \"" + rel_edge + "\"; valid: " + mnemon::kEdgeTypeNames);
       }
       ef = *p;
     }
@@ -1488,7 +1488,7 @@ int run_mnemon(int argc, char** argv) {
         auto et = mnemon::parse_edge_type(de.edge_type);
         if (!et) {
           throw std::runtime_error("invalid draft: edges[" + std::to_string(i) + "]: invalid edge_type \"" +
-                                   de.edge_type + "\" (valid: temporal, semantic, causal, entity)");
+                                   de.edge_type + "\" (valid: " + mnemon::kEdgeTypeNames + ")");
         }
         de.weight = je.value("weight", 0.0);
         if (de.weight == 0.0) de.weight = 0.5;
