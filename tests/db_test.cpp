@@ -391,3 +391,40 @@ TEST_CASE("compact reports a busy checkpoint and works once readers finish") {
   db.reset();
   CHECK_THROWS(Database::open_readonly(dir.string())->compact());
 }
+
+// Upstream d041c692: entities on more than max(20, 1%) of active insights are
+// ordinary words, not vocabulary worth admitting by index.
+TEST_CASE("known entities leave out words found on too many insights") {
+  struct Case {
+    const char* name;
+    int active, occurrences, deleted;
+    bool want_word;
+  };
+  for (const Case& c : {Case{"small store floor", 20, 20, 0, true}, Case{"above floor", 30, 21, 0, false},
+                        Case{"share boundary", 3000, 30, 0, true}, Case{"above share", 3000, 31, 0, false},
+                        Case{"fractional share", 2050, 21, 0, false}, Case{"deleted occurrences", 20, 20, 2, true},
+                        Case{"deleted denominator", 30, 21, 3000, false}}) {
+    INFO(c.name);
+    TempDir dir;
+    auto db = Database::open_readwrite(dir.string());
+    db->in_transaction([&] {
+      for (int n = 0; n < c.active + c.deleted; ++n) {
+        auto ins = make_insight("seed-" + std::to_string(n));
+        if (n < c.occurrences || n >= c.active) {
+          ins.entities = {"make", "make", ""};
+        }
+        if (n < 2) {
+          ins.entities.push_back("zebra");
+        }
+        db->insert_insight(ins);
+        if (n >= c.active) {
+          db->soft_delete_insight(ins.id);
+        }
+      }
+    });
+    const auto known = db->load_known_entities();
+    CHECK(known.contains("make") == c.want_word);
+    CHECK(known.contains("zebra"));
+    CHECK(known.size() == (c.want_word ? 2 : 1));
+  }
+}
