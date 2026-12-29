@@ -44,8 +44,8 @@ Tier C (importance 1, store only if genuinely reusable):
 → None of the above → STOP.
 
 **Step 2 — Does a highly overlapping memory already exist?**
-→ Yes, incremental new info → UPDATE (merge into existing)
-→ Yes, but contradicts/supersedes → REPLACE
+→ Yes, incremental new info → STORE the new content; review the existing memory separately
+→ Yes, but contradicts/supersedes → STORE and verify the new fact; explicitly forget the old ID only if superseded
 → No significant overlap → CREATE
 
 **Step 3 — Importance calibration**

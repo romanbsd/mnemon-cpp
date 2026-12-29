@@ -20,6 +20,7 @@
 #include "vector_math.hpp"
 #include "viz.hpp"
 
+#include <algorithm>
 #include <CLI/CLI.hpp>
 
 #include <array>
@@ -302,16 +303,11 @@ make_diff_options(const mnemon::graph_eng::EmbedCache& embed_cache, const std::v
   return options;
 }
 
-static void soft_delete_replaced(mnemon::Database& db, mnemon::graph_eng::EmbedCache& embed_cache,
-                                 const std::string& replaced_id, const std::string& replacement_id,
-                                 const char* operation) {
-  try {
-    db.soft_delete_insight(replaced_id);
-    db.log_op(operation, replaced_id, "replaced by " + replacement_id);
-    embed_cache.erase(replaced_id);
-  } catch (const std::exception& ex) {
-    std::cerr << "warning: soft-delete " << replaced_id << ": " << ex.what() << "\n";
-  }
+// Similarity cannot establish that two facts share a subject, value or
+// relationship, so only byte-identical content permits skipping a write.
+static std::string find_exact_duplicate_id(const std::vector<mnemon::Insight>& insights, std::string_view content) {
+  const auto it = std::ranges::find(insights, content, &mnemon::Insight::content);
+  return it == insights.end() ? std::string{} : it->id;
 }
 
 static nlohmann::json recall_result_json(const mnemon::search_engine::RecallResult& r) {
@@ -541,34 +537,17 @@ int run_mnemon(int argc, char** argv) {
 
     mnemon::search_engine::DiffSuggestion diff_sug = mnemon::search_engine::DiffSuggestion::Add;
     std::string diff_action = "added";
-    std::string replaced_id;
+    std::string duplicate_id;
     if (!rem_no_diff) {
-      auto dopts = make_diff_options(embed_cache, embed_vec);
-      auto dres = mnemon::search_engine::diff_insights(db->get_all_active_insights(), rem_content, dopts);
-      diff_sug = dres.suggestion;
-      if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Duplicate) {
+      const auto all_insights = db->get_all_active_insights();
+      // The suggestion is advisory; the caller merges or forgets deliberately.
+      diff_sug =
+          mnemon::search_engine::diff_insights(all_insights, rem_content, make_diff_options(embed_cache, embed_vec))
+              .suggestion;
+      duplicate_id = find_exact_duplicate_id(all_insights, rem_content);
+      if (!duplicate_id.empty()) {
         diff_action = "skipped";
-        if (!dres.matches.empty()) {
-          replaced_id = dres.matches[0].id;
-        }
-      } else if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Conflict) {
-        // A CONFLICT means the two texts appear to disagree. Silently
-        // soft-deleting one side is destructive and has repeatedly clobbered
-        // unrelated same-domain memories (long technical notes share vocabulary
-        // at >=0.7 similarity, and change-log words like "replaced"/"no longer"
-        // appear in almost all of them). Keep both; the caller sees
-        // diff_suggestion=CONFLICT and can merge or delete deliberately.
-        diff_action = "added";
-      } else if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Update) {
-        // Only auto-replace when the texts overlap heavily by TOKENS. Cosine
-        // similarity alone (same-domain embeddings cluster at 0.85+) is not
-        // enough evidence to destroy an existing memory.
-        if (!dres.matches.empty() && dres.matches[0].token_similarity >= 0.6) {
-          diff_action = "updated";
-          replaced_id = dres.matches[0].id;
-        } else {
-          diff_action = "added";
-        }
+        diff_sug = mnemon::search_engine::DiffSuggestion::Duplicate;
       }
     }
 
@@ -585,13 +564,13 @@ int run_mnemon(int argc, char** argv) {
     insight.updated_at = now;
 
     if (diff_action == "skipped") {
-      db->log_op("diff-skip", insight.id, "duplicate of " + replaced_id);
+      db->log_op("diff-skip", insight.id, "duplicate of " + duplicate_id);
       nlohmann::json o;
       o["id"] = insight.id;
       o["content"] = rem_content;
       o["action"] = "skipped";
       o["diff_suggestion"] = mnemon::search_engine::diff_suggestion_str(diff_sug);
-      o["replaced_id"] = replaced_id;
+      o["replaced_id"] = duplicate_id;
       print_json(o);
       return;
     }
@@ -608,9 +587,6 @@ int run_mnemon(int argc, char** argv) {
 
     try {
       db->in_transaction([&] {
-        if (diff_action == "updated" && !replaced_id.empty()) {
-          soft_delete_replaced(*db, embed_cache, replaced_id, insight.id, "diff-replace");
-        }
         db->insert_insight(insight);
         if (!embed_vec.empty()) {
           db->update_embedding(insight.id, embed_vec);
@@ -670,9 +646,6 @@ int run_mnemon(int argc, char** argv) {
     o["effective_importance"] = ei;
     o["auto_pruned"] = static_cast<int>(pruned_ids.size());
     o["auto_pruned_ids"] = pruned_ids;
-    if (!replaced_id.empty()) {
-      o["replaced_id"] = replaced_id;
-    }
     emit_remember_event(insight.id, insight.category, insight.importance, diff_action, resolve_store());
     print_json(o);
   });
@@ -1580,40 +1553,19 @@ int run_mnemon(int argc, char** argv) {
         }
       }
 
-      std::string action;
-      std::string replaced_id;
-
-      if (import_no_diff) {
-        action = "added";
-      } else {
-        auto dopts = make_diff_options(embed_cache, embed_vec);
-        auto all_insights = db->get_all_active_insights();
-        auto dres = mnemon::search_engine::diff_insights(all_insights, insight.content, dopts);
-        if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Duplicate) {
-          action = "skipped";
-          if (!dres.matches.empty()) replaced_id = dres.matches[0].id;
-        } else if (dres.suggestion == mnemon::search_engine::DiffSuggestion::Update) {
-          action = "updated";
-          if (!dres.matches.empty()) replaced_id = dres.matches[0].id;
-        } else {
-          // Includes CONFLICT: like remember, keep both records for review.
-          action = "added";
+      if (!import_no_diff) {
+        const auto duplicate_id = find_exact_duplicate_id(db->get_all_active_insights(), insight.content);
+        if (!duplicate_id.empty()) {
+          db->log_op("import-skip", insight.id, "duplicate of " + duplicate_id);
+          imported[idx] = duplicate_id;
+          results.push_back({idx, duplicate_id, insight.content, "skipped", ""});
+          continue;
         }
-      }
-
-      if (action == "skipped") {
-        db->log_op("import-skip", insight.id, "duplicate of " + replaced_id);
-        imported[idx] = !replaced_id.empty() ? replaced_id : insight.id;
-        results.push_back({idx, imported[idx], insight.content, action, ""});
-        continue;
       }
 
       std::string write_err;
       try {
         db->in_transaction([&] {
-          if (action == "updated" && !replaced_id.empty()) {
-            soft_delete_replaced(*db, embed_cache, replaced_id, insight.id, "import-replace");
-          }
           db->insert_insight(insight);
           if (!embed_vec.empty()) {
             db->update_embedding(insight.id, embed_vec);
@@ -1641,7 +1593,7 @@ int run_mnemon(int argc, char** argv) {
       imported_ids[insight.id] = true;
       imported_sources[insight.source] = true;
       refresh_ids[insight.id] = true;
-      results.push_back({idx, insight.id, insight.content, action, ""});
+      results.push_back({idx, insight.id, insight.content, "added", ""});
     }
 
     int edges_inserted = 0;
