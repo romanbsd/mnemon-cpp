@@ -16,6 +16,7 @@
 #include "recall.hpp"
 #include "setup.hpp"
 #include "time_util.hpp"
+#include "utf8.hpp"
 #include "uuid.hpp"
 #include "vector_math.hpp"
 #include "viz.hpp"
@@ -344,29 +345,8 @@ static constexpr int kDefaultBriefExcerptChars = 240;
 
 static void print_json_compact(const nlohmann::json& j) { std::cout << j.dump() << '\n'; }
 
-// Count Unicode codepoints in a UTF-8 string.
-static size_t utf8_len(const std::string& s) {
-  size_t n = 0;
-  for (size_t i = 0; i < s.size();) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    size_t adv = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
-    i += adv;
-    ++n;
-  }
-  return n;
-}
-
-// Byte-prefix covering the first `count` codepoints (never splits a codepoint).
-static std::string utf8_prefix(const std::string& s, size_t count) {
-  size_t i = 0, n = 0;
-  while (i < s.size() && n < count) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    size_t adv = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
-    i += adv;
-    ++n;
-  }
-  return s.substr(0, i);
-}
+using mnemon::utf8_len;
+using mnemon::utf8_prefix;
 
 // Flatten runs of whitespace to single spaces so one memory cannot turn a
 // discovery row into a large multi-line block (mirrors strings.Fields join).
@@ -501,7 +481,8 @@ int run_mnemon(int argc, char** argv) {
     }
     for (const auto& t : tags) {
       if (t.size() > 100) {
-        throw CLI::ValidationError("tag too long (" + std::to_string(t.size()) + " chars, max 100): " + t.substr(0, 50));
+        throw CLI::ValidationError("tag too long (" + std::to_string(t.size()) + " chars, max 100): " +
+                                   utf8_prefix(t, 50));
       }
     }
     auto ent_in = split_comma(rem_entities);
@@ -510,7 +491,8 @@ int run_mnemon(int argc, char** argv) {
     }
     for (const auto& e : ent_in) {
       if (e.size() > 200) {
-        throw CLI::ValidationError("entity too long (" + std::to_string(e.size()) + " chars, max 200): " + e.substr(0, 50));
+        throw CLI::ValidationError("entity too long (" + std::to_string(e.size()) + " chars, max 200): " +
+                                   utf8_prefix(e, 50));
       }
     }
     if (!mnemon::graph_eng::valid_entity_mode(rem_entity_mode)) {
@@ -1171,8 +1153,8 @@ int run_mnemon(int argc, char** argv) {
         ins.resize(8);
       }
       std::string det = e.detail;
-      if (det.size() > 60) {
-        det.replace(57, std::string::npos, "...");
+      if (utf8_len(det) > 60) {
+        det = utf8_prefix(det, 57) + "...";
       }
       std::cout << e.created_at << "  " << std::left << std::setw(8) << e.operation << "  " << std::setw(8) << ins
                 << "  " << det << "\n";

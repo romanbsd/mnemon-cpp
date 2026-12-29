@@ -1,6 +1,8 @@
 // Graphviz DOT + self-contained HTML/vis-network for `mnemon viz` (labels escaped, category/edge colors).
 #include "viz.hpp"
 
+#include "utf8.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <sstream>
@@ -11,9 +13,8 @@ namespace mnemon::viz {
 
 static std::string node_label(const Insight& i) {
   std::string content = i.content;
-  if (content.size() > 60) {
-    content.resize(60);
-    content += "...";
+  if (utf8_len(content) > 60) {
+    content = utf8_prefix(content, 60) + "...";
   }
   return "[" + i.category + "] " + content;
 }
