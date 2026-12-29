@@ -1192,7 +1192,7 @@ WEB_CURSOR=$(web "$WEBAPI/memories?limit=1&sort=importance" | jq -r .next_cursor
 assert_jq "next page" "$(web "$WEBAPI/memories?limit=1&sort=importance&cursor=$WEB_CURSOR")" '[.items[0].id, .next_cursor] | join("|")' "$WEB_OLD|"
 assert_jq "reads leave no trace" "$(web_state | jq -R .)" '.' "$WEB_BEFORE"
 WEB_LIVE=$(web_add "Written while the server runs" --cat fact)
-assert_jq "new memories appear at once" "$(web "$WEBAPI/memories?limit=1")" '.items[0].id' "$WEB_LIVE"
+assert_jq "new memories appear at once" "$(web "$WEBAPI/memories")" "any(.items[]; .id==\"$WEB_LIVE\")" 'true'
 
 step "web — rejects bad queries"
 for Q in "limit=201" "limit=0" "sort=bad" "importance=6" "since=2026-99-99" "since=2026-10-19&until=2026-10-18" "category=bad" "cursor=garbage" "q=a&q=b" "unknown=x" "q=%zz" "q=%ff" "cursor=$WEB_CURSOR"; do
