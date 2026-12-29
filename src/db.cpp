@@ -1471,6 +1471,18 @@ void Database::delete_edge(const std::string& source_id, const std::string& targ
 }
 
 void Database::delete_edges_by_node(const std::string& node_id) {
+  // Whatever superseded the node takes over what the node had superseded, so
+  // dropping the middle of a chain does not bring the oldest version back.
+  Statement bridge(db_, "INSERT INTO edges (source_id, target_id, edge_type, weight, metadata, created_at) "
+                        "SELECT newer.source_id, older.target_id, 'supersedes', MIN(newer.weight, older.weight), "
+                        "json_object('created_by', 'auto', 'via', newer.target_id), ? "
+                        "FROM edges newer JOIN edges older ON older.source_id = newer.target_id "
+                        "WHERE newer.target_id = ? AND newer.edge_type = 'supersedes' "
+                        "AND older.edge_type = 'supersedes' AND newer.source_id != older.target_id "
+                        "ON CONFLICT (source_id, target_id, edge_type) DO NOTHING");
+  bridge.bind_text(1, time_util::rfc3339_utc(time_util::now_utc()));
+  bridge.bind_text(2, node_id);
+  bridge.step();
   Statement st(db_, "DELETE FROM edges WHERE source_id = ? OR target_id = ?");
   st.bind_text(1, node_id);
   st.bind_text(2, node_id);
