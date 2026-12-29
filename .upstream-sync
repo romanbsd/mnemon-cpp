@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=16d5574c83195343674b315fb6c1e5f0e1a83104
-last_sha_subject=fix(setup): read the ZCode SessionStart guide as UTF-8
-last_sha_date=2026-10-26T20:22:33+08:00
+last_sha=f4745d0572130a69a31e0d78ccdd96127d77bd12
+last_sha_subject=fix(memory): verify embedding models and report recall fallback
+last_sha_date=2026-10-27T03:17:58+08:00

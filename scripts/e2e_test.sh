@@ -130,6 +130,24 @@ extract_id() {
   echo "$1" | jq -r '.id'
 }
 
+# start_mock DIR: run a loopback model provider for the current section and set
+# MOCK to its base URL. Requests are logged to DIR/requests.
+start_mock() {
+  mkdir -p "$1"
+  rm -f "$1/port"
+  : > "$1/requests"
+  python3 "$PROJECT_DIR/scripts/mock_provider.py" "$1/port" "$1/requests" &
+  MOCK_PID=$!
+  trap 'kill "$MOCK_PID" 2>/dev/null || true' EXIT
+  for _ in $(seq 100); do [ -s "$1/port" ] && break; sleep 0.1; done
+  MOCK="http://127.0.0.1:$(cat "$1/port")"
+}
+stop_mock() {
+  kill "$MOCK_PID" 2>/dev/null || true
+  wait "$MOCK_PID" 2>/dev/null || true
+  trap - EXIT
+}
+
 # ── Setup ─────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -856,6 +874,39 @@ else
   OUT=$($M --data-dir "$TESTDIR7" remember --no-diff "This insight will not be embedded" --cat fact --imp 3)
   assert_jq "embedded is false" "$OUT" '.embedded' 'false'
 fi
+
+# ══════════════════════════════════════════════════════════════════════
+banner "Embedding model failures are visible"
+# ══════════════════════════════════════════════════════════════════════
+
+PROBEDIR="$TESTDATA/embed_probe"
+start_mock "$PROBEDIR"
+probe() { NO_PROXY=127.0.0.1 MNEMON_EMBED_PROTOCOL="${PROTO:-ollama}" MNEMON_EMBED_DIMENSIONS='' MNEMON_EMBED_ENDPOINT="$MOCK/$1" $M --data-dir "$PROBEDIR" --embed-model selected-model "${@:2}"; }
+probe ok remember --no-diff "SQLite snapshot memory" --cat fact > /dev/null
+
+step "embed --status — probes the configured model"
+for case in ok:true missing:false empty:false; do
+  OUT=$(probe "${case%:*}" embed --status)
+  assert_jq "${case%:*}: embedding_available" "$OUT" '.embedding_available' "${case#*:}"
+  assert_jq "${case%:*}: ollama_available is reachability" "$OUT" '.ollama_available' 'true'
+  assert_jq "${case%:*}: stored coverage unaffected" "$OUT" '.coverage' '100%'
+done
+assert_jq "openai missing model" "$(PROTO=openai probe missing embed --status)" '.embedding_available' 'false'
+assert_jq "probe sends the selected model and synthetic text" "$(tail -1 "$PROBEDIR/requests")" '.body.model + "|" + .body.input' 'selected-model|availability probe'
+
+step "recall — warns once when the query cannot be embedded, and still answers"
+for mode in "" --brief --verbose; do
+  OUT=$(probe missing recall SQLite $mode 2>"$PROBEDIR/err")
+  assert_jq "result kept $mode" "$OUT" '.results | length' '1'
+  assert_jq "one warning line $mode" "$(wc -l < "$PROBEDIR/err")" '.' '1'
+done
+assert_contains "warning names the model and the fix" "$(cat "$PROBEDIR/err")" "warning: query embedding failed for model \"selected-model\"; continuing without vector similarity (check --embed-model or MNEMON_EMBED_MODEL and run 'mnemon embed --status')"
+assert_not_contains "provider text stays out" "$OUT$(cat "$PROBEDIR/err")" "private-provider-echo"
+probe empty recall SQLite > /dev/null 2>"$PROBEDIR/err"
+assert_contains "empty vector warns too" "$(cat "$PROBEDIR/err")" "without vector similarity"
+probe ok recall SQLite > /dev/null 2>"$PROBEDIR/err"
+assert_jq "healthy recall is quiet" "$(wc -c < "$PROBEDIR/err")" '.' '0'
+stop_mock
 
 # ══════════════════════════════════════════════════════════════════════
 banner "Milestone 8: Causal Candidates (2-hop BFS Neighborhood)"
