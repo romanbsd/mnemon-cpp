@@ -237,3 +237,53 @@ TEST_CASE("diff: a negated re-statement is a conflict, not a duplicate") {
   CHECK(suggest("Friday production deploys are allowed", "Friday production deploys are allowed") ==
         DiffSuggestion::Duplicate);
 }
+
+TEST_CASE("tokenize: non-ASCII punctuation separates words") {
+  CHECK(tokenize("isn’t “Qdrant”，fast") == TokenSet{"isn", "t", "qdrant", "fast"});
+}
+
+// Upstream 0c4ec533: markers are whole words or contractions.
+TEST_CASE("diff: negation markers respect word boundaries") {
+  const std::string suffix =
+      " for the regional production cluster following security review and automated compliance checks across all "
+      "services while ensuring observability resilience capacity backups restoration health readiness throughout "
+      "primary secondary environments";
+  const std::string zh = "，值班团队完成上线审核流程并记录服务状态以及所有关键指标，监控系统会持续观察业务运行情况和生产资源使用情况";
+  struct Case {
+    const char* name;
+    std::string existing, incoming;
+    DiffSuggestion want;
+  };
+  const Case cases[] = {
+      {"straight contraction", "Production deployment is allowed" + suffix,
+       "Production deployment isn't allowed" + suffix, DiffSuggestion::Conflict},
+      {"curly contraction", "Production deployment is allowed" + suffix,
+       "Production deployment isn’t allowed" + suffix, DiffSuggestion::Conflict},
+      {"equivalent apostrophes", "Production deployment isn't allowed" + suffix,
+       "Production deployment isn’t allowed" + suffix, DiffSuggestion::Duplicate},
+      {"unicode word boundary", "Production deployment is allowed" + suffix,
+       "Production deployment is allowed with Noté" + suffix, DiffSuggestion::Duplicate},
+      {"decomposed accent", "Production deployment is allowed" + suffix,
+       "Production deployment is allowed with Not\u0301" + suffix, DiffSuggestion::Duplicate},
+      {"noteworthy", "Production deployment is allowed" + suffix,
+       "Production deployment is noteworthy and allowed" + suffix, DiffSuggestion::Duplicate},
+      {"chinese intensifier", "生产部署状态稳定" + zh, "生产部署状态非常稳定" + zh, DiffSuggestion::Duplicate},
+      {"chinese future word", "生产部署计划已经确认" + zh, "未来生产部署计划已经确认" + zh, DiffSuggestion::Duplicate},
+  };
+  for (const auto& c : cases) {
+    INFO(c.name);
+    REQUIRE(jaccard_similarity(c.incoming, c.existing) > 0.9);
+    CHECK(suggest(c.existing.c_str(), c.incoming.c_str()) == c.want);
+  }
+}
+
+TEST_CASE("diff: negation is read in the embedding near-duplicate branch") {
+  Insight base;
+  base.id = "existing";
+  base.content = "Production deployment is allowed";
+  const std::vector<float> a{1.0F, 0.0F}, b{0.95F, 0.31225F};
+  DiffOptions opts;
+  opts.new_embedding = a;
+  opts.existing_embed.push_back({"existing", b});
+  CHECK(diff_insights({base}, "Production rollout is not allowed", opts).suggestion == DiffSuggestion::Conflict);
+}

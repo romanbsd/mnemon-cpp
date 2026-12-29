@@ -1,5 +1,7 @@
 #include "tokenize.hpp"
 
+#include "unicode_class.hpp"
+
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -8,7 +10,7 @@
 namespace mnemon::search_engine {
 
 // Manual UTF-8 decode: advances i and sets cp; invalid sequences consume one byte (lossy but safe).
-static bool utf8_next(std::string_view s, size_t& i, uint32_t& cp) {
+bool utf8_next(std::string_view s, size_t& i, uint32_t& cp) {
   if (i >= s.size()) {
     return false;
   }
@@ -95,6 +97,16 @@ const std::unordered_set<std::string>& stopwords() {
   return sw;
 }
 
+// Letters, digits and combining marks form words; punctuation in any script
+// (’ ， 。) separates them.
+static bool is_word_char(uint32_t cp) {
+  if (cp < 128) {
+    return std::isalnum(static_cast<int>(cp)) != 0;
+  }
+  const UnicodeClass c = unicode_class(cp);
+  return c == UnicodeClass::letter || c == UnicodeClass::digit || c == UnicodeClass::mark;
+}
+
 // Lowercase ASCII, split alnum/Latin words (minus stopwords), and bigram Han sequences.
 TokenSet tokenize(std::string_view text_sv) {
   TokenSet tokens;
@@ -121,7 +133,7 @@ TokenSet tokenize(std::string_view text_sv) {
       if (!cjk_buf.empty()) {
         flush_cjk(cjk_buf, tokens);
       }
-      if (cp > 127 || std::isalnum(static_cast<unsigned char>(cp))) {
+      if (is_word_char(cp)) {
         append_rune_utf8(word, cp);
       } else {
         if (!word.empty()) {
