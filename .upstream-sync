@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=f1f3bc96ac984c214a515f6ea3f7fa878a632193
-last_sha_subject=fix(memory): rank equal scores the same way every time
-last_sha_date=2026-12-23T08:28:01+07:00
+last_sha=fe842a1f24fe58fe300e36729b51c405584d0c9e
+last_sha_subject=fix(search): keep combining marks inside words
+last_sha_date=2026-12-24T08:46:23+06:00
