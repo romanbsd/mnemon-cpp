@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=7b5a64457a3444ed07cf08d9b8e082a26722956d
-last_sha_subject=fix(memory): admit supersedes on related and import
-last_sha_date=2026-08-19T22:58:48+08:00
+last_sha=2ce2ca4409d6ef0907a85a2c1d95961d084d58cf
+last_sha_subject=fix(embed): fall back to embeddings probe when models route is missing
+last_sha_date=2026-09-02T19:29:56-07:00

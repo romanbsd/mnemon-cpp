@@ -239,6 +239,29 @@ std::vector<float> OllamaClient::parse_embedding_response(const std::string& bod
   return result;
 }
 
+// Shared by embed() and the availability fallback so the probe and the real call
+// cannot drift apart; only the timeouts differ.
+static std::vector<float> request_embedding(const OllamaClient& c, const std::string& text, EmbedTask task,
+                                            void (*configure)(httplib::Client&)) {
+  const auto parts = split_endpoint(c.endpoint);
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+  if (parts.host_with_scheme.rfind("https://", 0) == 0) {
+    throw std::runtime_error(
+        "MNEMON_EMBED_ENDPOINT is https: rebuild mnemon with OpenSSL (CPPHTTPLIB_OPENSSL_SUPPORT) for HTTPS");
+  }
+#endif
+  httplib::Client cli(parts.host_with_scheme);
+  configure(cli);
+  const std::string suffix = c.embedding_path();
+  const std::string path = api_path(parts, suffix);
+  auto res = cli.Post(path, auth_headers(c), c.embedding_request_json(text, task), "application/json");
+  if (!res || res->status != 200) {
+    const char* which = c.api == EmbedApi::LlamaCpp ? "llama.cpp" : (c.api == EmbedApi::OpenAI ? "openai" : "ollama");
+    throw std::runtime_error(std::string(which) + " embed failed");
+  }
+  return c.parse_embedding_response(res->body);
+}
+
 bool OllamaClient::available() const {
   const auto parts = split_endpoint(endpoint);
 #ifndef CPPHTTPLIB_OPENSSL_SUPPORT
@@ -251,27 +274,24 @@ bool OllamaClient::available() const {
   const std::string suffix = availability_path();
   const std::string path = api_path(parts, suffix);
   auto res = cli.Get(path, auth_headers(*this));
-  return res && res->status == 200;
+  if (!res) {
+    return false;
+  }
+  // Some OpenAI-compatible providers (e.g. Voyage AI) serve embeddings but no
+  // models route. Only a missing route falls back; auth, quota and server
+  // errors still mean unavailable.
+  if (api == EmbedApi::OpenAI && (res->status == 404 || res->status == 405 || res->status == 501)) {
+    try {
+      return !request_embedding(*this, "availability probe", EmbedTask::Document, configure_client).empty();
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+  return res->status == 200;
 }
 
 std::vector<float> OllamaClient::embed(const std::string& text, EmbedTask task) const {
-  const auto parts = split_endpoint(endpoint);
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-  if (parts.host_with_scheme.rfind("https://", 0) == 0) {
-    throw std::runtime_error(
-        "MNEMON_EMBED_ENDPOINT is https: rebuild mnemon with OpenSSL (CPPHTTPLIB_OPENSSL_SUPPORT) for HTTPS");
-  }
-#endif
-  httplib::Client cli(parts.host_with_scheme);
-  configure_client_embed(cli);
-  const std::string suffix = embedding_path();
-  const std::string path = api_path(parts, suffix);
-  auto res = cli.Post(path, auth_headers(*this), embedding_request_json(text, task), "application/json");
-  if (!res || res->status != 200) {
-    const char* which = api == EmbedApi::LlamaCpp ? "llama.cpp" : (api == EmbedApi::OpenAI ? "openai" : "ollama");
-    throw std::runtime_error(std::string(which) + " embed failed");
-  }
-  return parse_embedding_response(res->body);
+  return request_embedding(*this, text, task, configure_client_embed);
 }
 
 } // namespace mnemon
