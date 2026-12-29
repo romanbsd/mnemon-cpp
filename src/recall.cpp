@@ -123,13 +123,19 @@ std::vector<VecHit> vector_search_from_cache(const std::unordered_map<std::strin
   return hits;
 }
 
+using ActiveInsights = std::unordered_map<std::string, const Insight*>;
+using EdgeCache = std::unordered_map<std::string, std::vector<Edge>>;
+
 // Layered beam: expand neighbors by structural edge weight + optional cosine to query; keep top `beam` per depth.
+// Anchors' neighborhoods overlap, so edge_cache holds each node's edges for the whole recall. A neighbor missing from
+// `active` is soft-deleted and never enters insight_map.
 void beam_search_from_anchor(Database& db, const std::string& start_id, double start_score,
                              std::span<const float> query_vec, const IntentWeights& weights, const Trav& params,
                              std::unordered_map<std::string, double>& score_map,
                              std::unordered_map<std::string, std::string>& via_map,
                              std::unordered_map<std::string, Insight>& insight_map,
-                             const std::unordered_map<std::string, std::vector<float>>* embed_cache) {
+                             const std::unordered_map<std::string, std::vector<float>>* embed_cache,
+                             const ActiveInsights& active, EdgeCache& edge_cache) {
   std::unordered_set<std::string> visited;
   visited.insert(start_id);
   int total_visited = 1;
@@ -150,8 +156,11 @@ void beam_search_from_anchor(Database& db, const std::string& start_id, double s
         current.push(cur);
         break;
       }
-      auto edges = db.get_edges_by_node(cur.id);
-      for (const auto& e : edges) {
+      auto cached = edge_cache.find(cur.id);
+      if (cached == edge_cache.end()) {
+        cached = edge_cache.emplace(cur.id, db.get_neighbor_edges(cur.id)).first;
+      }
+      for (const auto& e : cached->second) {
         if (total_visited >= params.visited) {
           break;
         }
@@ -180,9 +189,8 @@ void beam_search_from_anchor(Database& db, const std::string& start_id, double s
           score_map[neighbor] = neighbor_score;
           via_map[neighbor] = edge_type_str(e.edge_type);
           if (!insight_map.count(neighbor)) {
-            auto ins = db.get_insight_by_id(neighbor);
-            if (ins) {
-              insight_map[neighbor] = *ins;
+            if (auto ins = active.find(neighbor); ins != active.end()) {
+              insight_map[neighbor] = *ins->second;
             }
           }
         }
@@ -279,7 +287,11 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
   IntentWeights weights = get_weights(intent);
   Trav params = trav_for(intent);
 
-  auto all = db.get_all_active_insights();
+  const auto all = db.get_all_active_insights();
+  ActiveInsights active;
+  for (const auto& ins : all) {
+    active[ins.id] = &ins;
+  }
   std::unordered_map<std::string, std::vector<float>> embed_cache;
   bool has_embeddings = false;
   if (!query_vec.empty()) {
@@ -306,9 +318,8 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
     for (size_t rank = 0; rank < vec_hits.size(); ++rank) {
       double rrf = 1.0 / (kRrfK + static_cast<int>(rank) + 1);
       if (!fuse_existing_anchor(anchor_map, vec_hits[rank].id, rrf)) {
-        auto ins = db.get_insight_by_id(vec_hits[rank].id);
-        if (ins) {
-          anchor_map[vec_hits[rank].id] = Anchor{*ins, rrf, "vector"};
+        if (auto ins = active.find(vec_hits[rank].id); ins != active.end()) {
+          anchor_map[vec_hits[rank].id] = Anchor{*ins->second, rrf, "vector"};
         }
       }
     }
@@ -349,8 +360,10 @@ RecallResponse intent_aware_recall(Database& db, std::string_view query, const s
 
   const std::unordered_map<std::string, std::vector<float>>* ec_ptr =
       has_embeddings ? &embed_cache : nullptr;
+  EdgeCache edge_cache;
   for (const auto& [id, a] : anchor_map) {
-    beam_search_from_anchor(db, id, a.score, query_vec, weights, params, score_map, via_map, insight_map, ec_ptr);
+    beam_search_from_anchor(db, id, a.score, query_vec, weights, params, score_map, via_map, insight_map, ec_ptr, active,
+                            edge_cache);
   }
 
   int traversed_count = static_cast<int>(score_map.size());

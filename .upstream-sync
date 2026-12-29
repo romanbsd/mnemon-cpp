@@ -1,6 +1,6 @@
 # Last upstream commit evaluated by /upstream-sync.
 # Do not hand-edit unless reseeding via `scripts/upstream_sync.sh init --force`.
 upstream_url=https://github.com/mnemon-dev/mnemon.git
-last_sha=1c587cbb7a978dd4229d60d4d6c062470847c246
-last_sha_subject=feat(memory): keep the embedding model loaded and add gc --compact
-last_sha_date=2026-09-28T23:41:00-04:00
+last_sha=1648e886a60d1b19ba03abdc272087d53320aec5
+last_sha_subject=fix(recall): cut per-node SQLite reads that made cold recall slow
+last_sha_date=2026-09-28T23:41:28-04:00

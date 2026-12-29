@@ -125,6 +125,9 @@ public:
 
   void insert_edge(const Edge& e);
   std::vector<Edge> get_edges_by_node(const std::string& node_id);
+  // Edges touching node_id in a fixed order, heaviest first. Read from the
+  // covering indexes alone, so metadata and created_at are left empty.
+  std::vector<Edge> get_neighbor_edges(const std::string& node_id);
   std::vector<Edge> get_edges_by_node_and_type(const std::string& node_id, EdgeType t);
   std::vector<Edge> get_edges_by_source_and_type(const std::string& source_id, EdgeType t);
   std::vector<std::string> find_insights_with_entity(const std::string& entity, const std::string& exclude_id,
