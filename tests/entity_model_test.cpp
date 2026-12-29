@@ -3,8 +3,12 @@
 #include "../src/entity_model.hpp"
 #include "../src/model_http.hpp"
 
+#include <httplib.h>
+
+#include <chrono>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mnemon;
@@ -43,4 +47,19 @@ TEST_CASE("model timeouts use Go durations") {
     CHECK(parse(bad) == 15000);
   }
   ::unsetenv("MNEMON_TEST_TIMEOUT");
+}
+
+TEST_CASE("the model URL is posted to exactly as configured") {
+  httplib::Server server;
+  server.Post(".*", [](const httplib::Request& req, httplib::Response& res) { res.set_content(req.target, "text/plain"); });
+  const int port = server.bind_to_any_port("127.0.0.1");
+  std::thread thread([&] { server.listen_after_bind(); });
+  server.wait_until_ready();
+  const std::string base = "http://127.0.0.1:" + std::to_string(port);
+  for (const std::string path : {"/extract", "/extract/", "/"}) {
+    CHECK(post_model_json(base + path, "", "{}", std::chrono::seconds(5), "test").body == path);
+  }
+  CHECK(post_model_json(base, "", "{}", std::chrono::seconds(5), "test").body == "/");
+  server.stop();
+  thread.join();
 }

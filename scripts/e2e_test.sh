@@ -17,6 +17,7 @@ require_cmd() {
   fi
 }
 require_cmd jq "e.g. brew install jq, apt install jq — https://jqlang.github.io/jq/download/"
+require_cmd python3 "runs the mock model provider"
 if [ -z "${MNEMON_TEST_BINARY:-}" ]; then
   require_cmd cmake "CMake 3.24+ required to build (e.g. brew install cmake, apt install cmake)"
 fi
@@ -823,7 +824,7 @@ CJKDIR="$TESTDATA/cjk_preview"
 repeat() { printf "%0.s$1" $(seq "$2"); }
 $M --data-dir "$CJKDIR" remember --no-diff "$(repeat 记 70)" --cat fact > /dev/null
 assert_jq "log keeps 57 characters" "$($M --data-dir "$CJKDIR" log | tail -1 | jq -Rc '[scan("记")] | length')" '.' '57'
-assert_contains "log marks the cut" "$($M --data-dir "$CJKDIR" log)" "记..."
+assert_contains "log marks the cut" "$($M --data-dir "$CJKDIR" log)" "记[.][.][.]"
 assert_jq "viz keeps 60 characters" "$($M --data-dir "$CJKDIR" viz --format dot | grep -m1 记 | jq -Rc '[scan("记")] | length')" '.' '60'
 OUT=$($M --data-dir "$CJKDIR" remember "x" --tags "$(repeat 记 40)" 2>&1 || true)
 assert_contains "tag error counts bytes, echoes characters" "$OUT" "tag too long (120 chars, max 100): $(repeat 记 40)"
@@ -1171,6 +1172,7 @@ web_state() { $M --data-dir "$WEBDIR" --readonly recall --basic ferry | jq -r 'm
 WEB_BEFORE=$(web_state)
 $M --data-dir "$WEBDIR" web --port 0 > "$WEBDIR/out" 2> "$WEBDIR/err" &
 WEBPID=$!
+trap 'kill "$WEBPID" 2>/dev/null || true' EXIT
 for _ in $(seq 100); do grep -q stop "$WEBDIR/out" && break; sleep 0.1; done
 WEBURL=$(sed -n 's/^Mnemon Web: //p' "$WEBDIR/out")
 web() { curl -s --max-time 10 "$WEBURL$1"; }
@@ -1266,6 +1268,7 @@ assert_contains "--readonly" "$OUT" "web uses live read-only access; --readonly 
 kill -TERM "$WEBPID"
 WEBEXIT=0
 wait "$WEBPID" || WEBEXIT=$?
+trap - EXIT
 assert_jq "stops cleanly" "$WEBEXIT" '.' '0'
 
 # ══════════════════════════════════════════════════════════════════════
