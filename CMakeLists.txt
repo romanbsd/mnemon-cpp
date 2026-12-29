@@ -195,6 +195,9 @@ if(BUILD_TESTING)
     tests/yaml_lite_test.cpp
     tests/zcode_hooks_test.cpp
     tests/db_test.cpp
+    tests/recall_test.cpp
+    src/recall.cpp
+    src/intent.cpp
     src/zcode_hooks.cpp
     src/diff.cpp
     src/tokenize.cpp
