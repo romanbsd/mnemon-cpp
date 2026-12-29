@@ -255,8 +255,8 @@ void Database::exec_sql(const char* sql) {
   }
 }
 
-static void exec_begin_immediate_with_retry(sqlite3* db) {
-  for (int attempt = 0; attempt < kTransactionBeginAttempts; ++attempt) {
+static void exec_begin_immediate_with_retry(sqlite3* db, int attempts) {
+  for (int attempt = 0; attempt < attempts; ++attempt) {
     char* err = nullptr;
     int rc = sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, &err);
     if (rc == SQLITE_OK) {
@@ -267,7 +267,7 @@ static void exec_begin_immediate_with_retry(sqlite3* db) {
     if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED) {
       throw std::runtime_error(msg);
     }
-    if (attempt + 1 == kTransactionBeginAttempts) {
+    if (attempt + 1 == attempts) {
       throw std::runtime_error("begin transaction: " + msg);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(25 * (attempt + 1)));
@@ -550,10 +550,10 @@ END)SQL");
 }
 
 // Re-entrant depth counter: nested callers share one BEGIN/COMMIT pair.
-void Database::in_transaction(std::function<void()> fn) {
+void Database::in_transaction(std::function<void()> fn, int busy_attempts) {
   const bool outermost = tx_depth_ == 0;
   if (outermost) {
-    exec_begin_immediate_with_retry(db_);
+    exec_begin_immediate_with_retry(db_, busy_attempts > 0 ? busy_attempts : kTransactionBeginAttempts);
   }
   ++tx_depth_;
   bool depth_decremented = false;
@@ -1510,6 +1510,25 @@ void Database::log_op(const std::string& operation, const std::string& insight_i
     }
   } catch (const std::exception& ex) {
     std::cerr << "warning: oplog: " << ex.what() << "\n";
+  }
+}
+
+void Database::log_read(const std::string& operation, const std::string& insight_id, const std::string& detail,
+                        const std::vector<std::string>& ids) {
+  if (readonly_) {
+    return;
+  }
+  try {
+    in_transaction(
+        [&] {
+          for (const auto& id : ids) {
+            increment_access_count(id);
+          }
+          record_op(operation, insight_id, detail);
+        },
+        1);
+  } catch (const std::exception& e) {
+    std::cerr << "warning: read metadata: " << e.what() << "\n";
   }
 }
 

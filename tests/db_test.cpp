@@ -6,6 +6,7 @@
 
 #include <sqlite3.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <random>
@@ -427,4 +428,33 @@ TEST_CASE("known entities leave out words found on too many insights") {
     CHECK(known.contains("zebra"));
     CHECK(known.size() == (c.want_word ? 2 : 1));
   }
+}
+
+// Upstream fe2cb4aa: a read's access counts and log entry commit together, and a
+// busy writer costs the read one timeout rather than one per result.
+TEST_CASE("read metadata is recorded together or not at all") {
+  TempDir dir;
+  auto db = Database::open_readwrite(dir.string());
+  for (const char* id : {"a", "b", "c"}) {
+    db->insert_insight(make_insight(id));
+  }
+  const auto count = [&](const char* id) { return db->get_insight_by_id(id)->access_count; };
+  db->log_read("recall", "", "q=x hits=2", {"a", "b"});
+  CHECK((count("a") == 1 && count("b") == 1 && count("c") == 0));
+  CHECK(db->get_oplog(10).size() == 1);
+
+  sqlite3* other = nullptr;
+  REQUIRE(sqlite3_open((dir.path / "mnemon.db").string().c_str(), &other) == SQLITE_OK);
+  REQUIRE(sqlite3_exec(other,
+                       "CREATE TRIGGER reject_log BEFORE INSERT ON oplog BEGIN SELECT RAISE(ABORT, 'log failure'); END",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+  db->log_read("recall", "", "q=x hits=2", {"a", "b"});
+  CHECK((count("a") == 1 && count("b") == 1));
+
+  REQUIRE(sqlite3_exec(other, "DROP TRIGGER reject_log; BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+  const auto start = std::chrono::steady_clock::now();
+  db->log_read("recall", "", "q=x hits=3", {"a", "b", "c"});
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(9)); // the busy timeout is 5s
+  CHECK(count("a") == 1);
+  sqlite3_close(other);
 }
