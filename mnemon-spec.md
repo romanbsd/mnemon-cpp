@@ -324,7 +324,7 @@ Validation: any other value passed to `--cat` produces error `invalid category "
 
 **Composite PK**: `(source_id, target_id, edge_type)`. `INSERT OR REPLACE` semantics for upsert.
 
-**`supersedes`** is directed: the source replaces the target. It is an authority claim, not a similarity signal, so it is never mirrored (§6.2 `link`), and an insight cannot supersede itself: inserting such an edge is an error. The other four types are mutual and stored in both directions, except `causal` edges created automatically (§7.4.3).
+**`supersedes`** is directed: the source replaces the target. It is an authority claim, not a similarity signal, so it is never mirrored (§6.2 `link`), and an insight cannot supersede itself: inserting such an edge is an error. `mnemon link` and the automatic generators store the other four types in both directions, except `causal` edges created automatically (§7.4.3). `mnemon import` stores each edge of a draft once, as listed.
 
 **`metadata`** is a flat string→string map. Common keys: `sub_type` (e.g. `"backbone"`, `"proximity"`, `"causes"`, `"enables"`, `"prevents"`), `direction` (`"precedes"`/`"succeeds"`), `created_by` (`"auto"`, `"claude"`), `cosine`, `overlap`, `entity`, `hours_diff`, `reason`, `via` (§5.6). Empty `metadata` serializes as `"{}"`.
 
@@ -909,6 +909,8 @@ Match is case-sensitive and exact-token (no substring). Implementations should h
 
 Entities already stored on active insights widen extraction. Add any capitalized token (`\b([A-Z][a-zA-Z0-9]+)\b`), then any `[a-zA-Z0-9]+` word, that exactly matches a known entity and is not an acronym stopword.
 
+An entity found on more than `max(20, 1% of active insights)` distinct active insights does not count as known: it carries little ranking signal, and ordinary words would otherwise spread from write to write. Pattern matches, dictionary matches and provided entities are not affected.
+
 #### 7.2.5 Result
 
 `extracted` = regex matches in pattern order, then dictionary matches, then known entities, deduplicated keeping the first occurrence. `--entity-mode` decides the final list:
@@ -1025,7 +1027,7 @@ Constants: `autoSemanticThreshold = 0.80`, `maxAutoSemanticEdges = 3`.
 
 Requires embeddings. Skipped if the new insight has no embedding.
 
-Equal similarities are ordered by insight ID, here and in §7.4.5, so results do not depend on map order.
+Equal cosine similarities are ordered by insight ID, here and in §7.4.5, so results do not depend on map order. The token-overlap fallback has no such tie-break.
 
 1. Iterate the embed cache (or query `GetAllEmbeddings`). For each `(otherID, otherVec)` where `otherID != new.ID`:
    - Compute `cosSim = cosine(insightVec, otherVec)`.
@@ -1334,11 +1336,11 @@ Environment variables:
 | `MNEMON_EMBED_MODEL` | `nomic-embed-text` | Model name sent to the API |
 | `MNEMON_EMBED_DIMENSIONS` | unset (use model native) | Optional positive output dimension |
 | `MNEMON_EMBED_API_KEY` | unset | Bearer token for OpenAI-compatible servers; never sent to Ollama |
-| `MNEMON_EMBED_KEEP_ALIVE` | unset | Passed to Ollama as `keep_alive`, unchanged |
+| `MNEMON_EMBED_KEEP_ALIVE` | `30m` | Sent to Ollama as `keep_alive` with every embedding, which overrides the server's own setting |
 
 `--embed-model` overrides `MNEMON_EMBED_MODEL`.
 
-**Proxies.** Requests to a remote endpoint follow `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Loopback endpoints never use a proxy: a system proxy would misroute them. This applies to every model client.
+**Proxies.** Requests to a remote endpoint follow `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. Loopback endpoints never use a proxy: a system proxy would misroute them. This applies to every model client. The C++ port supports `http://` proxies only; with any other scheme or an invalid port the provider counts as unavailable, so credentials are never sent unencrypted by accident.
 
 **HTTPS** endpoints need a build with OpenSSL. Without it the provider counts as unavailable.
 
@@ -1845,7 +1847,7 @@ Each request opens the database with `mode=ro` (not immutable), `query_only=1` a
 
 Every store result also has `updated_at`. Deleted insights and their edges never appear. Activity omits operation details, which can hold deleted content.
 
-**Filters**: `q` (literal substring), `category`, `entity`, `tag`, `source` (exact), `importance` (minimum), `since` and `until` (`YYYY-MM-DD`, both inclusive), `sort` (`newest`, `updated`, `importance`, `relevance`). `relevance` needs `q`, prefers earlier occurrences, then shorter content, and ranks only the newest 5000 matches. Unknown or repeated parameters are errors.
+**Filters**: `q` (literal substring), `category`, `entity`, `tag`, `source` (exact), `importance` (minimum), `since` and `until` (`YYYY-MM-DD`, both inclusive), `sort` (`newest`, `updated`, `importance`, `relevance`). `relevance` without `q` means `newest`; with it, it prefers earlier occurrences, then shorter content, and ranks only the newest 5000 matches. Unknown or repeated parameters are errors.
 
 **Cursors** are opaque and bound to the store and query that produced them. Their encoding differs from the Go binary's. Paging stops at 100,000 rows.
 

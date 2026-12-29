@@ -74,6 +74,18 @@ static std::string env_either(const char* upper, const char* lower) {
 // Remote endpoints follow HTTPS_PROXY/HTTP_PROXY/NO_PROXY, since credential
 // gateways inject auth at the proxy. Loopback servers never use a proxy.
 // ponytail: plain-HTTP proxies only (cpp-httplib has no TLS-to-proxy or SOCKS).
+// Other schemes are refused: falling back would send credentials unencrypted.
+static bool is_loopback(const std::string& host) {
+  in_addr v4{};
+  if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+    return reinterpret_cast<const unsigned char*>(&v4)[0] == 127;
+  }
+  in6_addr v6{};
+  return host == "localhost" ||
+         (inet_pton(AF_INET6, host.c_str(), &v6) == 1 &&
+          (IN6_IS_ADDR_LOOPBACK(&v6) || (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127)));
+}
+
 static void apply_proxy_env(httplib::Client& cli, const std::string& host_with_scheme) {
   const size_t sep = host_with_scheme.find("://");
   std::string host = host_with_scheme.substr(sep + 3);
@@ -81,7 +93,7 @@ static void apply_proxy_env(httplib::Client& cli, const std::string& host_with_s
     host.erase(0, at + 1);
   }
   host = host.front() == '[' ? host.substr(1, host.find(']') - 1) : host.substr(0, host.find(':'));
-  if (host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0) {
+  if (is_loopback(host)) {
     return;
   }
   std::string proxy = host_with_scheme.compare(0, sep, "https") == 0 ? env_either("HTTPS_PROXY", "https_proxy")
@@ -90,6 +102,9 @@ static void apply_proxy_env(httplib::Client& cli, const std::string& host_with_s
     return;
   }
   if (const size_t s = proxy.find("://"); s != std::string::npos) {
+    if (proxy.compare(0, s, "http") != 0) {
+      throw std::runtime_error("unsupported proxy scheme in HTTP_PROXY/HTTPS_PROXY: only http:// is supported");
+    }
     proxy.erase(0, s + 3);
   }
   proxy = proxy.substr(0, proxy.find('/'));
@@ -344,7 +359,11 @@ bool OllamaClient::available() const {
   }
 #endif
   httplib::Client cli(parts.host_with_scheme);
-  apply_proxy_env(cli, parts.host_with_scheme);
+  try {
+    apply_proxy_env(cli, parts.host_with_scheme);
+  } catch (const std::exception&) {
+    return false;
+  }
   configure_client(cli);
   const std::string suffix = availability_path();
   const std::string path = api_path(parts, suffix);
@@ -389,7 +408,9 @@ HttpReply post_model_json(const std::string& url, const std::string& api_key, co
   if (!api_key.empty()) {
     headers.emplace("Authorization", "Bearer " + api_key);
   }
-  const auto res = cli.Post(parts.path_prefix.empty() ? "/" : parts.path_prefix, headers, body, "application/json");
+  // Unlike a base URL, this one is complete, so a trailing slash is part of it.
+  const std::string path = parts.path_prefix + (parts.path_prefix.empty() || url.ends_with('/') ? "/" : "");
+  const auto res = cli.Post(path, headers, body, "application/json");
   if (!res) {
     const bool timed_out = std::chrono::steady_clock::now() - start >= timeout;
     throw std::runtime_error(timed_out ? "context deadline exceeded" : what + " request failed");

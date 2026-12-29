@@ -141,7 +141,7 @@ export MNEMON_EMBED_ENDPOINT=http://127.0.0.1:11434
 export MNEMON_EMBED_MODEL=nomic-embed-text:v1.5
 ```
 
-Use `ollama ps` to inspect loaded models. `OLLAMA_KEEP_ALIVE` accepts durations such as `5m`, `30m`, or `24h`.
+Use `ollama ps` to inspect loaded models. mnemon asks for `30m` with each request, which overrides the server setting; change it with `MNEMON_EMBED_KEEP_ALIVE`. Both accept durations such as `5m`, `30m`, or `24h`.
 
 ## Tests
 

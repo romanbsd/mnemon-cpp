@@ -279,6 +279,26 @@ TEST_CASE("remote embedding endpoints honor proxy env while loopback bypasses it
   }
   CHECK(proxied == 1);
 
+  // Other spellings of loopback. Whether anything answers there is irrelevant.
+  for (const char* host : {"[::1]", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.1]"}) {
+    remote.endpoint = "http://" + std::string(host) + ":1/v1";
+    CHECK_FALSE(remote.available());
+  }
+  CHECK(proxied == 1);
+  remote.endpoint = "http://127.example.invalid/v1";
+  CHECK(remote.available());
+  CHECK(proxied == 2);
+
+  // Proxies we cannot use: never downgrade to plain HTTP, never throw.
+  remote.endpoint = "http://embed.invalid/v1";
+  for (const std::string bad : {"https://u:pw@127.0.0.1:" + std::to_string(port),
+                                "socks5://127.0.0.1:" + std::to_string(port), std::string("http://proxy:abc")}) {
+    setenv("HTTP_PROXY", bad.c_str(), 1);
+    CHECK_FALSE(remote.available());
+    CHECK_THROWS(remote.embed("x", mnemon::EmbedTask::Document));
+  }
+  CHECK(proxied == 2);
+
   proxy.stop();
   thread.join();
 }
